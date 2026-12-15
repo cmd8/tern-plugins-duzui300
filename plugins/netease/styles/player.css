@@ -2,7 +2,7 @@
 	--netease-cover: 108px;
 
 	&.sf-main,
-	[data-role~='netease-player__main'] {
+	&[data-role~='netease-player__main'] {
 		display: flex;
 		flex: 1 1 auto;
 		flex-direction: column;
@@ -122,7 +122,7 @@
 		font-size: 0.85em;
 		text-align: center;
 	}
-	[data-role~='netease-player__dock'] {
+	&[data-role~='netease-player__dock'] {
 		align-items: center;
 		gap: 4px;
 		width: 100%;

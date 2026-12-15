@@ -955,6 +955,9 @@ local function handle_state(msg: { [string]: any })
 		end
 	elseif track ~= "" then
 		share_art()
+		if meta_for_track(track) == nil then
+			ensure_meta(next_state)
+		end
 	end
 
 	record_peak(running, playing, peak)
@@ -1959,6 +1962,13 @@ tern.block.define("player", {
 			handle_action(block, ui_event.act)
 		elseif ui_event.ev == "change" and type(ui_event.value) == "number" then
 			set_volume(block, ui_event.value)
+		end
+	end,
+
+	unmount = function(block: Block, _context: BlockCx)
+		local pane = block.context.pane
+		if blocks[pane] == block then
+			blocks[pane] = nil
 		end
 	end,
 })

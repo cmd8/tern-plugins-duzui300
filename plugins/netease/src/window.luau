@@ -66,7 +66,7 @@ local function switch_to_pane_tab(cx: WindowCx, pane: PaneInfo)
 			end
 			if tab.position >= 1 and tab.position <= 9 then
 				pcall(function()
-					cx:action("tab_" .. tostring(tab.position))
+					cx:action("goto_tab:" .. tostring(tab.position))
 				end)
 			end
 			return
@@ -180,6 +180,30 @@ tern.chrome.status(function(_pane: StatusPaneInfo): { StatusSegment }?
 			command = "plugin.netease.open",
 		},
 	}
+end)
+
+-- Status segments are cached per focused pane; the host's snapshot changes behind
+-- the window half's back, so poll it and drop the cache when it moves.
+local status_stamp: number? = nil
+local status_timer: TimerHandle? = nil
+
+local function poll_status()
+	local snap = netease.read_snapshot()
+	local stamp = if snap then snap.updated_at else 0
+	if stamp ~= status_stamp then
+		status_stamp = stamp
+		tern.chrome.refresh()
+	end
+	status_timer = tern.timer(2000, poll_status)
+end
+
+status_timer = tern.timer(2000, poll_status)
+
+tern.on("unload", function()
+	if status_timer then
+		status_timer:cancel()
+		status_timer = nil
+	end
 end)
 
 tern.carly.context(function(_cx: WindowCx): string?
