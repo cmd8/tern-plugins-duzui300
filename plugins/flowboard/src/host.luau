@@ -77,6 +77,7 @@ type State = {
 	file_missing: boolean,
 	disk_text: string?,
 	disk_hash: string?,
+	clean_text: string,
 	conflict: boolean,
 	conflict_disk_text: string?,
 	show_diff: boolean,
@@ -680,7 +681,7 @@ local function parse(text: string): Doc
 						table.insert(lane.cards, make_card(body_text, checked, bullet, line, {}))
 						card_index = #lane.cards
 						lane.gaps[card_index] = {}
-					elseif trim(line) == DONE_MARKER then
+					elseif not is_indented(line) and trim(line) == DONE_MARKER then
 						flush_blanks_to_gap()
 						lane.done = true
 					elseif card_index > 0 and is_blank(line) then
@@ -1020,6 +1021,7 @@ local function apply_doc(state: State, doc: Doc, text: string, preserve_ids: boo
 	state.file_missing = false
 	state.disk_text = text
 	state.disk_hash = tern.sha256(text)
+	state.clean_text = serialize(state)
 	if preserve_ids then
 		if prev_sel_id then
 			local l, c = find_card_by_id(state, prev_sel_id)
@@ -1065,6 +1067,7 @@ local function write_board(state: State, cx: BlockCx?, force: boolean?): boolean
 		if ok and current == text then
 			state.disk_text = current
 			state.disk_hash = tern.sha256(current)
+			state.clean_text = text
 			state.file_missing = false
 			clear_conflict(state, cx)
 			state.error = nil
@@ -1079,6 +1082,7 @@ local function write_board(state: State, cx: BlockCx?, force: boolean?): boolean
 	end
 	state.disk_text = text
 	state.disk_hash = tern.sha256(text)
+	state.clean_text = text
 	state.file_missing = false
 	clear_conflict(state, cx)
 	state.error = nil
@@ -1648,7 +1652,7 @@ local function start_card_edit(state: State, cx: BlockCx, lane_index: number, ca
 	}
 	state.focus = "editor"
 	state.selected = if card_index then { lane = lane_index, card = card_index } else nil
-	state.folded[lane.slug] = nil
+	state.folded[tostring(lane.id)] = nil
 	focus_later(cx, editor_id(state, "card", lane_index))
 end
 
@@ -1679,7 +1683,7 @@ local function start_lane_edit(state: State, cx: BlockCx, lane_index: number, ne
 		base_text = base_text,
 	}
 	state.focus = "editor"
-	state.folded[lane.slug] = nil
+	state.folded[tostring(lane.id)] = nil
 	focus_later(cx, editor_id(state, "lane", lane_index))
 end
 
@@ -1768,16 +1772,11 @@ commit_editor = function(state: State, cx: BlockCx?)
 				end
 				return
 			end
-			local old_slug = lane.slug
 			local was_done = lane.done
 			lane.title = text
 			lane.slug = lane_slug(text)
 			lane.done = was_done or text:lower() == "done"
 			lane.heading_raw = nil
-			if state.folded[old_slug] then
-				state.folded[old_slug] = nil
-				state.folded[lane.slug] = true
-			end
 		end
 	end
 	state.editing = nil
@@ -2018,7 +2017,7 @@ local function lane_view(state: State, lane_index: number, lane: Lane): Node?
 	local editing_lane = state.editing ~= nil and state.editing.kind == "lane" and state.editing.lane == lane_index
 	local head: { Node } = {}
 	if state.view == "list" then
-		local is_folded = state.folded[lane.slug] == true
+		local is_folded = state.folded[tostring(lane.id)] == true
 		head[#head + 1] = with(ui.button("", {
 			key = "fold",
 			icon = if is_folded then "chev-r" else "chev",
@@ -2120,7 +2119,7 @@ local function lane_view(state: State, lane_index: number, lane: Lane): Node?
 		}), { actions = { click = "add_card:" .. lane.id } }),
 	}
 
-	local folded = state.view == "list" and state.folded[lane.slug] == true
+	local folded = state.view == "list" and state.folded[tostring(lane.id)] == true
 	return ui.el("div", {
 		key = "lane-" .. lane.id,
 		motionKey = "lane-" .. lane.id,
@@ -2679,7 +2678,7 @@ local function visual_columns_for_nav(state: State): { NavColumn }
 		end
 	else
 		for lane_idx, lane in ipairs(state.lanes) do
-			if lane_is_visible(state, lane_idx, lane) and state.folded[lane.slug] ~= true then
+			if lane_is_visible(state, lane_idx, lane) and state.folded[tostring(lane.id)] ~= true then
 				local lane_cards: NavColumn = {}
 				for _, card_idx in ipairs(visible_cards(state, lane)) do
 					table.insert(lane_cards, { lane = lane_idx, card = card_idx })
@@ -2905,6 +2904,7 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 	if act == "reload_external" then
 		if not state.conflict and state.editing == nil then
 			reload_from_disk(state, cx, true, false)
+			state.undo, state.redo = {}, {}
 		end
 		return
 	end
@@ -3087,7 +3087,7 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 		if lane_id then
 			local _, lane = find_lane_by_id(state, lane_id)
 			if lane then
-				state.folded[lane.slug] = if state.folded[lane.slug] == true then nil else true
+				state.folded[tostring(lane.id)] = if state.folded[tostring(lane.id)] == true then nil else true
 			end
 		end
 		return
@@ -3320,6 +3320,7 @@ local function start_sync_loop(state: State, cx: BlockCx)
 					if ok and type(current) == "string" then
 						if serialize(state) == "" then
 							apply_doc(state, parse(current), current, true)
+							state.undo, state.redo = {}, {}
 							state.error = nil
 							publish_summary(state)
 							cx:render()
@@ -3340,8 +3341,9 @@ local function start_sync_loop(state: State, cx: BlockCx)
 					local hash = tern.sha256(current)
 					if state.disk_hash ~= nil and hash ~= state.disk_hash then
 						local local_text = serialize(state)
-						if state.disk_text == nil or local_text == state.disk_text then
+						if local_text == state.clean_text then
 							apply_doc(state, parse(current), current, true)
+							state.undo, state.redo = {}, {}
 							state.error = nil
 							publish_summary(state)
 							cx:render()
@@ -3468,7 +3470,9 @@ tern.block.define("board", {
 			redo = {},
 			error = err,
 			stopped = false,
+			clean_text = "",
 		}
+		state.clean_text = serialize(state)
 		publish_summary(state)
 		start_sync_loop(state, cx)
 		return state
@@ -3755,5 +3759,16 @@ tern.block.define("board", {
 			hide_done = state.hide_done,
 			folded = state.folded,
 		}
+	end,
+
+	unmount = function(state: State, _cx: BlockCx)
+		state.stopped = true
+		local handle = active_timers[state.pane]
+		if handle then
+			pcall(function()
+				handle:cancel()
+			end)
+			active_timers[state.pane] = nil
+		end
 	end,
 })

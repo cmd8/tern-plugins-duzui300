@@ -415,6 +415,13 @@ tern.on("window_start", function(cx: WindowCx)
 	scan_panes(cx)
 end)
 
+-- window_start does not rerun after a plugin reload; catch panes that survived it.
+tern.timer(1000, function(cx)
+	if cx and not has_board_panes() then
+		scan_panes(cx)
+	end
+end)
+
 tern.on("pane_created", function(ev: PaneEvent, cx: WindowCx)
 	local info = cx.session:pane(ev.pane)
 	if info and info.block == KIND then
@@ -619,8 +626,9 @@ local function quick_add_flow(cx: WindowCx, preferred_path: string?)
 				return
 			end
 			local lane_items: { PickItem } = {}
-			if snap and snap.lanes and #snap.lanes > 0 then
-				for _, lane in ipairs(snap.lanes) do
+			local lanes = snap and snap.lanes or {}
+			if #lanes > 0 then
+				for _, lane in ipairs(lanes) do
 					local title = lane.title or "Untitled"
 					table.insert(lane_items, {
 						label = title,
@@ -628,7 +636,11 @@ local function quick_add_flow(cx: WindowCx, preferred_path: string?)
 						icon = if lane.complete then "check" else "kanban",
 					})
 				end
-			elseif summary and summary.lanes and #summary.lanes > 0 then
+			elseif err then
+				cx2:toast("error", "Flow Board", tostring(err))
+				return
+			elseif summary and summary.path and normalize_path(summary.path) == normalize_path(target_path)
+				and summary.lanes and #summary.lanes > 0 then
 				for _, lane in ipairs(summary.lanes) do
 					table.insert(lane_items, {
 						label = lane.title,
@@ -637,10 +649,6 @@ local function quick_add_flow(cx: WindowCx, preferred_path: string?)
 					})
 				end
 			else
-				if err then
-					cx2:toast("error", "Flow Board", tostring(err))
-					return
-				end
 				cx2:toast("info", "Flow Board", "Board has no lanes yet. Open it to create default lanes.")
 				return
 			end
@@ -838,9 +846,9 @@ tern.chrome.widget("progress", {
 		if overdue > 0 then
 			tone = "error"
 		elseif due_today > 0 then
-			tone = "warn"
+			tone = "warning"
 		elseif total > 0 and open == 0 then
-			tone = "ok"
+			tone = "success"
 		end
 
 		local rows: { WidgetCardRow } = {
