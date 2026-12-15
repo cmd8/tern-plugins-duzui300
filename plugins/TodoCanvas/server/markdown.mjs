@@ -44,24 +44,17 @@ function parseWipLimit(title) {
 
 function classifyRole(title, isDone) {
   const lower = title.trim().toLowerCase();
-  if (isDone || lower === "done" || lower === "completed" || lower === "archive") {
+  if (isDone || /\b(done|completed|archive|archived)\b/.test(lower)) {
     return "done";
   }
   if (
     parseWipLimit(title) !== null ||
-    lower.includes("now") ||
-    lower.includes("focus") ||
-    lower.includes("doing") ||
-    lower.includes("in progress")
+    /\b(now|focus|doing)\b/.test(lower) ||
+    /\bin\s+progress\b/.test(lower)
   ) {
     return "focus";
   }
-  if (
-    lower.includes("icebox") ||
-    lower.includes("idea") ||
-    lower.includes("backlog") ||
-    lower.includes("someday")
-  ) {
+  if (/\b(icebox|ideas?|backlog|someday)\b/.test(lower)) {
     return "icebox";
   }
   return "active";
@@ -288,8 +281,12 @@ export function toggleCard(doc, cardId) {
   return true;
 }
 
+function singleLine(value) {
+  return String(value == null ? "" : value).replace(/[\r\n]+/g, " ").trim();
+}
+
 export function updateCardText(doc, cardId, newText) {
-  const clean = newText.trim();
+  const clean = singleLine(newText);
   if (!clean) return false;
   const found = findCard(doc, cardId);
   if (!found) return false;
@@ -345,9 +342,9 @@ export function moveCard(doc, cardId, targetLaneId) {
 }
 
 export function addCard(doc, targetLaneId, text) {
-  const clean = text.trim();
+  const clean = singleLine(text);
   if (!clean) return null;
-  const target = doc.lanes.find((l) => l.id === targetLaneId) || doc.lanes[0];
+  const target = doc.lanes.find((l) => l.id === targetLaneId);
   if (!target) return null;
 
   const key = clean.toLowerCase();

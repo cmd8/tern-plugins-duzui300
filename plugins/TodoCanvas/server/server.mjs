@@ -1,6 +1,7 @@
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import {
@@ -38,6 +39,9 @@ const SESSION_TOKEN = crypto.randomBytes(16).toString("hex");
 const MAX_BODY_BYTES = 1024 * 1024;
 const CONFIG_FILE = path.join(dataDir, "config.json");
 const INFO_FILE = path.join(dataDir, "server-info.json");
+const IDLE_EXIT_MS = 10 * 60 * 1000;
+let lastActivity = Date.now();
+let shuttingDown = false;
 
 // fileKey -> { watcher, clients: Set<res>, debounceTimer }
 const watchRegistry = new Map();
@@ -49,9 +53,18 @@ function normalizePath(p) {
   return path.resolve(String(p || ""));
 }
 
+function expandHome(raw) {
+  const s = String(raw || "").trim();
+  if (s === "~" || s.startsWith("~/") || s.startsWith("~\\")) {
+    return path.join(os.homedir(), s.slice(1));
+  }
+  return s;
+}
+
 function isAllowedMarkdownFile(filePath) {
   if (!filePath || typeof filePath !== "string") return false;
   try {
+    if (!path.isAbsolute(filePath)) return false;
     const resolved = normalizePath(filePath);
     if (!/\.md$/i.test(resolved)) return false;
     return fs.existsSync(resolved) && fs.statSync(resolved).isFile();
@@ -139,8 +152,9 @@ function discoverCandidateFiles(extraDirs = []) {
 }
 
 function resolveTargetFile(requestedFile) {
-  if (requestedFile && isAllowedMarkdownFile(requestedFile)) {
-    return normalizePath(requestedFile);
+  if (typeof requestedFile === "string" && requestedFile.trim() !== "") {
+    const requested = expandHome(requestedFile);
+    return isAllowedMarkdownFile(requested) ? normalizePath(requested) : null;
   }
   const cfg = loadConfig();
   if (cfg.activeFile && isAllowedMarkdownFile(cfg.activeFile)) {
@@ -193,10 +207,16 @@ function atomicWriteMarkdown(filePath, content) {
   }
 }
 
-function pushUndo(filePath, rawContent) {
+function contentHash(raw) {
+  return crypto.createHash("sha256").update(raw).digest("hex").slice(0, 16);
+}
+
+// Each entry remembers the content hash the mutation produced, so undo never
+// overwrites edits made outside TodoCanvas after the mutation.
+function pushUndo(filePath, rawContent, afterHash) {
   const key = normalizePath(filePath).toLowerCase();
   const stack = undoStacks.get(key) || [];
-  stack.push(rawContent);
+  stack.push({ raw: rawContent, afterHash });
   if (stack.length > MAX_UNDO) stack.shift();
   undoStacks.set(key, stack);
 }
@@ -204,7 +224,7 @@ function pushUndo(filePath, rawContent) {
 function readGraph(filePath) {
   const resolved = normalizePath(filePath);
   const raw = fs.readFileSync(resolved, "utf8");
-  const hash = crypto.createHash("sha256").update(raw).digest("hex").slice(0, 16);
+  const hash = contentHash(raw);
   const doc = parseTodoMarkdown(raw);
   const pins = loadPins(resolved);
   const payload = buildGraphPayload(doc, resolved, pins);
@@ -272,6 +292,10 @@ function checkToken(req, urlObj) {
 }
 
 function sendJson(res, status, obj) {
+  if (res.headersSent) {
+    res.destroy();
+    return;
+  }
   const body = JSON.stringify(obj);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
@@ -307,6 +331,7 @@ function readJsonBody(req) {
 }
 
 const server = http.createServer(async (req, res) => {
+  lastActivity = Date.now();
   try {
     const urlObj = new URL(req.url || "/", "http://127.0.0.1");
 
@@ -364,7 +389,7 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "POST" && urlObj.pathname === "/api/connect") {
       const body = await readJsonBody(req);
-      const rawPath = String(body.file || "").trim().replace(/^["']|["']$/g, "");
+      const rawPath = expandHome(String(body.file || "").trim().replace(/^["']|["']$/g, ""));
       if (!isAllowedMarkdownFile(rawPath)) {
         sendJson(res, 404, { error: `Markdown file not found: ${rawPath || "(empty)"}` });
         return;
@@ -379,6 +404,10 @@ const server = http.createServer(async (req, res) => {
       const requested = urlObj.searchParams.get("file") || "";
       const resolved = resolveTargetFile(requested);
       if (!resolved) {
+        if (requested.trim() !== "") {
+          sendJson(res, 404, { error: `Markdown file not found: ${requested}` });
+          return;
+        }
         sendJson(res, 200, { empty: true, files: discoverCandidateFiles() });
         return;
       }
@@ -394,12 +423,13 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 404, { error: "No Markdown file connected" });
         return;
       }
+      const graph = readGraph(resolved);
       res.writeHead(200, {
         "Content-Type": "text/event-stream; charset=utf-8",
         "Cache-Control": "no-cache, no-transform",
         Connection: "keep-alive",
       });
-      res.write(`event: graph\ndata: ${JSON.stringify(readGraph(resolved))}\n\n`);
+      res.write(`event: graph\ndata: ${JSON.stringify(graph)}\n\n`);
       subscribeSse(resolved, res);
       return;
     }
@@ -414,13 +444,38 @@ const server = http.createServer(async (req, res) => {
       const key = resolved.toLowerCase();
       const stack = undoStacks.get(key) || [];
       if (stack.length === 0) {
-        sendJson(res, 200, readGraph(resolved));
+        const payload = readGraph(resolved);
+        payload.undone = false;
+        sendJson(res, 200, payload);
         return;
       }
-      const previous = stack.pop();
-      atomicWriteMarkdown(resolved, previous);
+      const currentRaw = fs.readFileSync(resolved, "utf8");
+      const currentHash = contentHash(currentRaw);
+      let snapshot = null;
+      let skipped = 0;
+      while (stack.length > 0) {
+        const entry = stack.pop();
+        if (entry && typeof entry === "object" && entry.afterHash === currentHash) {
+          snapshot = entry;
+          break;
+        }
+        skipped++;
+      }
+      if (stack.length === 0) {
+        undoStacks.delete(key);
+      }
+      if (!snapshot) {
+        const payload = readGraph(resolved);
+        payload.undone = false;
+        payload.stale = skipped > 0;
+        sendJson(res, 200, payload);
+        return;
+      }
+      atomicWriteMarkdown(resolved, snapshot.raw);
       broadcastGraph(resolved);
-      sendJson(res, 200, readGraph(resolved));
+      const payload = readGraph(resolved);
+      payload.undone = true;
+      sendJson(res, 200, payload);
       return;
     }
 
@@ -460,6 +515,8 @@ const server = http.createServer(async (req, res) => {
       let changed = false;
       let createdId = null;
       let createdLaneId = null;
+      let editedId = null;
+      let editedOldId = null;
 
       if (action === "toggle") {
         changed = toggleCard(doc, body.cardId);
@@ -474,6 +531,9 @@ const server = http.createServer(async (req, res) => {
         }
       } else if (action === "edit") {
         changed = updateCardText(doc, body.cardId, String(body.text || ""));
+        if (changed) {
+          editedOldId = body.cardId;
+        }
       } else if (action === "add") {
         const created = addCard(doc, body.laneId, String(body.text || ""));
         if (created) {
@@ -510,12 +570,28 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
-      pushUndo(resolved, raw);
       const nextMarkdown = serializeTodoMarkdown(doc);
+      pushUndo(resolved, raw, contentHash(nextMarkdown));
+      if (editedOldId) {
+        const laneIdx = doc.lanes.findIndex((lane) => lane.cards.some((card) => card.id === editedOldId));
+        const cardIdx = laneIdx >= 0 ? doc.lanes[laneIdx].cards.findIndex((card) => card.id === editedOldId) : -1;
+        const reparsed = parseTodoMarkdown(nextMarkdown);
+        const newCard = laneIdx >= 0 && cardIdx >= 0 ? reparsed.lanes[laneIdx]?.cards[cardIdx] : null;
+        if (newCard && newCard.id !== editedOldId) {
+          editedId = newCard.id;
+          const pins = loadPins(resolved);
+          if (pins[editedOldId]) {
+            pins[newCard.id] = pins[editedOldId];
+            delete pins[editedOldId];
+            savePins(resolved, pins);
+          }
+        }
+      }
       atomicWriteMarkdown(resolved, nextMarkdown);
       const payload = readGraph(resolved);
       payload.createdId = createdId;
       payload.createdLaneId = createdLaneId;
+      payload.editedId = editedId;
       broadcastGraph(resolved);
       sendJson(res, 200, payload);
       return;
@@ -538,7 +614,14 @@ server.listen(0, "127.0.0.1", () => {
 });
 
 function shutdown() {
-  try { fs.unlinkSync(INFO_FILE); } catch {}
+  if (shuttingDown) return;
+  shuttingDown = true;
+  try {
+    const current = JSON.parse(fs.readFileSync(INFO_FILE, "utf8"));
+    if (current && current.pid === process.pid) {
+      fs.unlinkSync(INFO_FILE);
+    }
+  } catch {}
   for (const entry of watchRegistry.values()) {
     clearTimeout(entry.debounceTimer);
     if (entry.watcher) {
@@ -553,8 +636,15 @@ function shutdown() {
   setTimeout(() => process.exit(0), 250).unref();
 }
 
-process.stdin.resume();
-process.stdin.on("end", shutdown);
-process.stdin.on("close", shutdown);
+setInterval(() => {
+  let clients = 0;
+  for (const entry of watchRegistry.values()) {
+    clients += entry.clients.size;
+  }
+  if (clients === 0 && Date.now() - lastActivity > IDLE_EXIT_MS) {
+    shutdown();
+  }
+}, 60 * 1000).unref();
+
 process.on("SIGTERM", shutdown);
 process.on("SIGINT", shutdown);

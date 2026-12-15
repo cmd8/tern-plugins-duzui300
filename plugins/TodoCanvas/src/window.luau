@@ -17,8 +17,15 @@ local server_child: Child? = nil
 local server_port: number? = nil
 local server_token: string? = nil
 local server_starting = false
+local server_start_seq = 0
 local pending_opens: { PendingOpen } = {}
 local last_browser_block: number? = nil
+do
+	local ok, saved = pcall(tern.kv.get, "last_browser_block")
+	if ok and type(saved) == "number" then
+		last_browser_block = saved
+	end
+end
 
 local function trim(text: string): string
 	return (text:match("^%s*(.-)%s*$")) or ""
@@ -44,20 +51,41 @@ local function basename(path: string): string
 	return stripped:match("[^\\/]+$") or stripped
 end
 
+local function expand_home(raw: string): string
+	local path = trim(raw)
+	if path == "~" or path:sub(1, 2) == "~/" or path:sub(1, 2) == "~\\" then
+		local home = tern.getenv("USERPROFILE") or tern.getenv("HOME") or ""
+		if home ~= "" then
+			return if path == "~" then home else join(home, path:sub(3))
+		end
+	end
+	return path
+end
+
 local function url_encode(text: string): string
 	return (text:gsub("([^%w%-_%.~])", function(ch: string)
 		return string.format("%%%02X", string.byte(ch))
 	end))
 end
 
-local function save_last_path(path: string)
-	pcall(tern.kv.set, "last_todo_path", path)
+local function save_last_path(path: string?)
+	if type(path) == "string" and path ~= "" then
+		pcall(tern.kv.set, "last_todo_path", path)
+	end
+end
+
+local function save_browser_block(id: number?)
+	last_browser_block = id
+	pcall(tern.kv.set, "last_browser_block", id)
 end
 
 local function read_last_path(): string?
 	local ok, val = pcall(tern.kv.get, "last_todo_path")
-	if ok and type(val) == "string" and val ~= "" and tern.fs.exists(val) then
-		return val
+	if ok and type(val) == "string" and val ~= "" then
+		local path = expand_home(val)
+		if tern.fs.exists(path) then
+			return path
+		end
 	end
 	return nil
 end
@@ -124,22 +152,26 @@ local function open_browser_pane(cx: WindowCx, path: string, how: string)
 	if last_browser_block ~= nil then
 		local existing = cx.session:pane(last_browser_block)
 		if existing and existing.kind == "browser" then
-			cx.browser:call({ op = "goto", block = last_browser_block, url = url }):next(function(res, err, fresh_cx)
+			local block_id = last_browser_block
+			cx.browser:call({ op = "goto", block = block_id, url = url }):next(function(res, err, fresh_cx)
 				if fresh_cx == nil then
 					return
 				end
 				if err or (res and res.error) then
-					last_browser_block = nil
+					save_browser_block(nil)
 					open_browser_pane(fresh_cx, path, how)
 					return
 				end
 				pcall(function()
-					fresh_cx.session:focus(last_browser_block :: number)
+					fresh_cx.browser:call({ op = "release", block = block_id })
+				end)
+				pcall(function()
+					fresh_cx.layout:focus(block_id)
 				end)
 			end)
 			return
 		else
-			last_browser_block = nil
+			save_browser_block(nil)
 		end
 	end
 
@@ -171,7 +203,7 @@ local function open_browser_pane(cx: WindowCx, path: string, how: string)
 			return
 		end
 		if res and res.ok and type(res.ok.block) == "number" then
-			last_browser_block = res.ok.block
+			save_browser_block(res.ok.block)
 			-- Release automation banner while keeping the browser block open and interactive
 			fresh_cx.browser:call({ op = "release", block = res.ok.block })
 		end
@@ -199,6 +231,8 @@ local function start_server(cx: WindowCx?)
 		return
 	end
 	server_starting = true
+	server_start_seq += 1
+	local start_seq = server_start_seq
 	local script_path = join(join(tern.plugin.dir, "server"), "server.mjs")
 	if not tern.fs.exists(script_path) then
 		server_starting = false
@@ -241,15 +275,34 @@ local function start_server(cx: WindowCx?)
 		end,
 		exit = function(ev: SpawnExit)
 			tern.log.warn("todo-canvas server exited code=" .. tostring(ev.status))
+			if start_seq ~= server_start_seq then
+				return
+			end
 			server_child = nil
 			server_port = nil
 			server_token = nil
 			server_starting = false
+			pending_opens = {}
 		end,
 	})
 
 	if ok then
 		server_child = child_or_err
+		tern.timer(10000, function(fresh_cx: WindowCx?)
+			if start_seq ~= server_start_seq or server_port ~= nil or server_child == nil then
+				return
+			end
+			tern.log.warn("todo-canvas server did not report ready within 10s")
+			pcall(function()
+				(server_child :: Child):kill("terminate")
+			end)
+			server_child = nil
+			server_starting = false
+			pending_opens = {}
+			if fresh_cx then
+				fresh_cx:toast("error", "Todo Canvas", "Server did not start within 10 seconds.")
+			end
+		end)
 	else
 		server_starting = false
 		pending_opens = {}
@@ -260,37 +313,68 @@ local function start_server(cx: WindowCx?)
 	end
 end
 
+local function use_existing_server(cx: WindowCx, path: string?, how: string): boolean
+	if not try_read_server_info() then
+		return false
+	end
+	local target_path = path or ""
+	local ok = pcall(function()
+		tern.fetch("http://127.0.0.1:" .. tostring(server_port) .. "/health", { timeout_ms = 800 }, function(result, fresh_cx)
+			if fresh_cx == nil then
+				return
+			end
+			if result and not result.error and result.status == 200 then
+				open_browser_pane(fresh_cx, target_path, how)
+				return
+			end
+			server_port = nil
+			server_token = nil
+			if server_starting then
+				pending_opens = {}
+			end
+			table.insert(pending_opens, { path = path, how = how })
+			start_server(fresh_cx)
+		end)
+	end)
+	return ok
+end
+
 local function ensure_server_and_open(cx: WindowCx, path: string?, how: string)
-	if path ~= nil and path ~= "" and not tern.fs.exists(path) then
-		cx:toast("error", "Todo Canvas", "File not found: " .. path)
+	local target = if path ~= nil and path ~= "" then expand_home(path) else nil
+	if target ~= nil and not tern.fs.exists(target) then
+		cx:toast("error", "Todo Canvas", "File not found: " .. target)
 		return
 	end
+	path = target
 
 	if server_child ~= nil and try_read_server_info() then
 		open_browser_pane(cx, path, how)
 		return
 	end
+	if try_read_server_info() then
+		if use_existing_server(cx, path, how) then
+			return
+		end
+		server_port = nil
+		server_token = nil
+	end
 
+	if server_starting then
+		pending_opens = {}
+	end
 	table.insert(pending_opens, { path = path, how = how })
 	start_server(cx)
 end
 
-tern.on("window_start", function(cx: WindowCx)
-	start_server(cx)
-end)
+-- The server starts on first use, so a window that never opens the atlas keeps no Node process.
 
 tern.on("unload", function()
-	if server_child ~= nil then
-		pcall(function()
-			server_child:kill("terminate")
-		end)
-		server_child = nil
-	end
-	pcall(tern.fs.remove, join(tern.plugin.data, "server-info.json"))
+	-- The server outlives plugin reloads and shares its URL with other windows;
+	-- it exits on its own after a long idle period with no clients.
+	pending_opens = {}
 	server_port = nil
 	server_token = nil
 	server_starting = false
-	pending_opens = {}
 	last_browser_block = nil
 end)
 
@@ -343,7 +427,7 @@ tern.command({
 			if fresh_cx == nil or input == nil then
 				return
 			end
-			local clean = trim(input):gsub("^[\"']", ""):gsub("[\"']$", "")
+			local clean = expand_home((trim(input):gsub("^[\"']", ""):gsub("[\"']$", "")))
 			if clean == "" then
 				return
 			end
@@ -457,8 +541,9 @@ tern.carly.export("open", {
 	local how = if raw_how == "over" or raw_how == "below" then raw_how else "beside"
 
 	if type(raw_path) == "string" and trim(raw_path) ~= "" then
-		ensure_server_and_open(cx, trim(raw_path), how)
-		return { path = trim(raw_path) }
+		local target = expand_home(raw_path)
+		ensure_server_and_open(cx, target, how)
+		return { path = target }
 	end
 
 	local last = read_last_path()

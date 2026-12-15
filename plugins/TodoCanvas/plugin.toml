@@ -1,7 +1,7 @@
 schema = 1
 id = "todo-canvas"
 name = "Todo Canvas"
-version = "0.6.0"
+version = "0.6.1"
 description = "Interactive force-directed semantic constellation graph for Markdown TODO files inside Tern's built-in browser pane with live two-way sync."
 icon = "sparkle"
 window = "src/window.luau"

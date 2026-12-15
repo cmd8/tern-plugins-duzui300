@@ -632,6 +632,7 @@
   // App state
   let graph = null;
   let eventSource = null;
+  let sseDisconnected = false;
   let mode = "atlas"; // atlas | semantic | focus
   let showDone = false;
   let searchQuery = "";
@@ -740,7 +741,11 @@
       if (res.ok) {
         const data = await res.json();
         if (data && data.nodes) mergeGraph(data, false);
-        showToast("Undone");
+        if (data && data.undone === false) {
+          showToast(data.stale ? "File changed on disk; undo skipped" : "Nothing to undo");
+        } else {
+          showToast("Undone");
+        }
       }
     } catch {}
   }
@@ -1720,9 +1725,9 @@
   function updateTopbar() {
     const dot = document.getElementById("sync-dot");
     const label = document.getElementById("source-label");
-    if (!graph) {
+    if (!graph || sseDisconnected) {
       dot.classList.add("disconnected");
-      label.textContent = "Connect TODO.md...";
+      label.textContent = graph ? "Disconnected" : "Connect TODO.md...";
       return;
     }
     dot.classList.remove("disconnected");
@@ -1830,7 +1835,7 @@
     emb.style.borderColor = n.color + "88";
     const embImg = document.getElementById("insp-emblem-img");
     if (embImg) embImg.src = spriteUrlForRole(n.role);
-    inspTitleEl.value = n.text;
+    if (document.activeElement !== inspTitleEl) inspTitleEl.value = n.text;
     const nbs = (adjMap.get(n.id) || []).sort((a, b) => b.weight - a.weight);
     document.getElementById("insp-submeta").textContent = `${n.laneTitle} · Connected ${nbs.length}`;
 
@@ -1896,8 +1901,8 @@
   document.getElementById("insp-close").onclick = closeInspector;
   inspSwitch.onclick = async () => {
     if (!selectedId) return;
-    await mutate({ action: "toggle", cardId: selectedId });
-    showToast("Status updated", true);
+    const res = await mutate({ action: "toggle", cardId: selectedId });
+    if (res) showToast("Status updated", true);
   };
   inspTitleEl.addEventListener("keydown", async (e) => {
     if (e.key === "Enter" && !e.shiftKey) {
@@ -1905,8 +1910,14 @@
       if (!selectedId) return;
       const next = inspTitleEl.value.trim();
       if (next) {
-        await mutate({ action: "edit", cardId: selectedId, text: next });
-        showToast("Saved", true);
+        const res = await mutate({ action: "edit", cardId: selectedId, text: next });
+        if (res) {
+          if (res.editedId) {
+            selectedId = res.editedId;
+            renderInspector();
+          }
+          showToast("Saved", true);
+        }
       }
     }
   });
@@ -1914,20 +1925,22 @@
     if (!selectedId || !graph) return;
     const focusLane = graph.lanes.find((l) => l.role === "focus");
     if (!focusLane) return;
-    await mutate({ action: "move", cardId: selectedId, laneId: focusLane.id });
+    const res = await mutate({ action: "move", cardId: selectedId, laneId: focusLane.id });
+    if (!res) return;
     flyTo(0, 0, 1.2);
     showToast(`Promoted → ${focusLane.title}`, true);
   };
   document.getElementById("insp-unpin").onclick = async () => {
     if (!selectedId) return;
-    await mutate({ action: "unpin", cardId: selectedId });
-    simEnergy = 0.6;
+    const res = await mutate({ action: "unpin", cardId: selectedId });
+    if (res) simEnergy = 0.6;
   };
   document.getElementById("insp-delete").onclick = async () => {
     if (!selectedId) return;
     const id = selectedId;
+    const res = await mutate({ action: "delete", cardId: id });
+    if (!res) return;
     closeInspector();
-    await mutate({ action: "delete", cardId: id });
     showToast("Star removed", true);
   };
 
@@ -2055,6 +2068,10 @@
     const payload = { action: "add", laneId: targetLaneId, text };
     if (qaWorldPos) { payload.x = qaWorldPos.x; payload.y = qaWorldPos.y; }
 
+    const res = await mutate(payload);
+    if (!res || !res.createdId) {
+      return;
+    }
     if (keepOpen) {
       qaInput.value = "";
       qaWorldPos = null;
@@ -2063,16 +2080,12 @@
     } else {
       closeQuickAdd();
     }
-
-    const res = await mutate(payload);
-    if (res && res.createdId) {
-      const created = simById.get(res.createdId);
-      if (created) {
-        spawnBirthRipple(created.x, created.y, created.color);
-        if (!keepOpen) {
-          selectedId = created.id;
-          renderInspector();
-        }
+    const created = simById.get(res.createdId);
+    if (created) {
+      spawnBirthRipple(created.x, created.y, created.color);
+      if (!keepOpen) {
+        selectedId = created.id;
+        renderInspector();
       }
     }
     const lane = graph?.lanes?.find((l) => l.id === targetLaneId);
@@ -2317,6 +2330,10 @@
     }
     eventSource = new EventSource(`/events?file=${encodeURIComponent(filePath)}&token=${encodeURIComponent(TOKEN)}`);
     eventSource.addEventListener("graph", (ev) => {
+      if (sseDisconnected) {
+        sseDisconnected = false;
+        updateTopbar();
+      }
       try {
         const next = JSON.parse(ev.data);
         if (!graph || next.hash !== graph.hash) {
@@ -2324,6 +2341,12 @@
         }
       } catch {}
     });
+    eventSource.onerror = () => {
+      if (!sseDisconnected) {
+        sseDisconnected = true;
+        updateTopbar();
+      }
+    };
   }
 
   async function bootstrap() {
