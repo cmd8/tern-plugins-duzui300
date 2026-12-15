@@ -106,6 +106,138 @@ local function reload_caches()
 	cached_live = kv_table("live_agents")
 end
 
+local CACHE_TTL_S = 120
+local recent_scan_running = false
+local last_background_scan = 0
+local active_scan_children: { [number]: any } = {}
+
+local function cache_is_fresh(): boolean
+	local ok, at = pcall(tern.kv.get, "recent_at")
+	return ok and type(at) == "number" and os.time() - at <= CACHE_TTL_S
+end
+
+local function compact_recent_row(s: any): any
+	return {
+		agent = s.agent,
+		id = s.id,
+		title = s.title or "",
+		cwd = s.cwd or "",
+		path = s.path or "",
+		time = s.time or 0,
+	}
+end
+
+local function persist_recent(rows: { any }, limit: number?): { any }
+	local max_rows = limit or RECENT_CACHE_MAX
+	local top = {}
+	for i = 1, math.min(#rows, max_rows) do
+		top[i] = compact_recent_row(rows[i])
+	end
+	cached_recent = top
+	pcall(tern.kv.set, "recent_sessions", tern.json.array(top))
+	pcall(tern.kv.set, "recent_at", os.time())
+	return top
+end
+
+local function insert_top(top: { any }, limit: number, row: any)
+	local t = row.time or 0
+	local n = #top
+	if n >= limit and t <= (top[n].time or 0) then
+		return
+	end
+	local pos = n + 1
+	while pos > 1 and t > (top[pos - 1].time or 0) do
+		pos -= 1
+	end
+	table.insert(top, pos, row)
+	if #top > limit then
+		table.remove(top)
+	end
+end
+
+local function scan_recent_stream(
+	limit: number,
+	filter: ((any) -> boolean)?,
+	on_done: (any, string?, WindowCx?) -> ()
+)
+	local top: { any } = {}
+	local err_lines: { string } = {}
+	local spawned_pid: number? = nil
+	local ok, child_or_err = pcall(function()
+		return tern.process.spawn({ "node", DIR .. "/scan.js", "--ndjson" }, {
+			env = { TERN_PLUGIN_DATA = DATA_DIR },
+			split = "lines",
+			stdout = function(line)
+				if line == "" then return end
+				local okj, row = pcall(tern.json.decode, line)
+				if okj and type(row) == "table" and row.agent and row.id then
+					if not filter or filter(row) then
+						insert_top(top, limit, row)
+					end
+				end
+			end,
+			stderr = function(line)
+				local t = trim(line)
+				if t ~= "" and #err_lines < 5 then
+					err_lines[#err_lines + 1] = t
+				end
+			end,
+			exit = function(res, cx)
+				if spawned_pid then
+					active_scan_children[spawned_pid] = nil
+				end
+				if res.status ~= 0 and #top == 0 then
+					local message = if type(res.stderr) == "string" and trim(res.stderr) ~= ""
+						then trim(res.stderr)
+						elseif #err_lines > 0 then table.concat(err_lines, "\n")
+						else "scan exited " .. tostring(res.status)
+					on_done(nil, message:sub(1, 200), cx)
+				else
+					on_done(top, nil, cx)
+				end
+			end,
+		})
+	end)
+	if ok and child_or_err then
+		spawned_pid = child_or_err.pid
+		active_scan_children[spawned_pid] = child_or_err
+	elseif not ok then
+		on_done(nil, tostring(child_or_err):sub(1, 200), nil)
+	end
+end
+
+local function background_scan_recent()
+	if recent_scan_running then
+		return
+	end
+	local now = os.time()
+	if now - last_background_scan < 30 then
+		return
+	end
+	last_background_scan = now
+	recent_scan_running = true
+	scan_recent_stream(RECENT_CACHE_MAX, nil, function(rows, err, _cx)
+		recent_scan_running = false
+		if err or not rows then
+			return
+		end
+		persist_recent(rows)
+		tern.chrome.refresh()
+	end)
+end
+
+local recent_refresh_timer: TimerHandle? = nil
+
+local function schedule_recent_refresh()
+	if recent_refresh_timer then
+		return
+	end
+	recent_refresh_timer = tern.timer(2000, function()
+		recent_refresh_timer = nil
+		background_scan_recent()
+	end)
+end
+
 local function display_title_of(s: any): string
 	local entry = cached_aliases_tags[key_of(s)]
 	if type(entry) == "table" and type(entry.alias) == "string" and trim(entry.alias) ~= "" then
@@ -458,49 +590,23 @@ end
 
 local function quick_resume(cx: WindowCx)
 	reload_caches()
-	if #cached_recent > 0 then
+	if #cached_recent > 0 and cache_is_fresh() then
 		open_quick_resume_picker(cx, cached_recent)
 		return
 	end
 	cx:toast("info", "Scanning agent sessions…")
-	local ok, err = pcall(function()
-		tern.process.run(
-			{ "node", DIR .. "/scan.js" },
-			{ env = { TERN_PLUGIN_DATA = DATA_DIR }, timeout_ms = 30000 },
-			function(r, cx2)
-				if not cx2 then return end
-				if r.status ~= 0 then
-					cx2:toast("error", "Session scan failed", (r.stderr or ""):sub(1, 200))
-					return
-				end
-				local okj, rows = pcall(tern.json.decode, r.stdout)
-				if not okj or type(rows) ~= "table" then
-					cx2:toast("error", "Session scan returned invalid JSON")
-					return
-				end
-				table.sort(rows, function(a, b) return (a.time or 0) > (b.time or 0) end)
-				local top = {}
-				for i = 1, math.min(#rows, RECENT_CACHE_MAX) do
-					local s = rows[i]
-					top[i] = {
-						agent = s.agent,
-						id = s.id,
-						title = s.title or "",
-						cwd = s.cwd or "",
-						path = s.path or "",
-						time = s.time or 0,
-					}
-				end
-				cached_recent = top
-				pcall(tern.kv.set, "recent_sessions", tern.json.array(top))
-				tern.chrome.refresh()
-				open_quick_resume_picker(cx2, top)
-			end
-		)
+	recent_scan_running = true
+	scan_recent_stream(RECENT_CACHE_MAX, nil, function(rows, err, cx2)
+		recent_scan_running = false
+		local use_cx = cx2 or cx
+		if err or not rows then
+			use_cx:toast("error", "Session scan failed", err or "unknown error")
+			return
+		end
+		local top = persist_recent(rows)
+		tern.chrome.refresh()
+		open_quick_resume_picker(use_cx, top)
 	end)
-	if not ok then
-		cx:toast("error", "Agent Sessions: node not found", tostring(err):sub(1, 200))
-	end
 end
 
 local function decode_link_payload(url: string): (string, any)
@@ -642,6 +748,43 @@ tern.on("window_start", function(cx)
 	reload_caches()
 	sync_live_agents_now(cx)
 	tern.chrome.refresh()
+	if not cache_is_fresh() then
+		schedule_recent_refresh()
+	end
+end)
+
+-- window_start does not rerun after a plugin reload; refresh the window-side views once.
+tern.timer(1200, function(cx)
+	reload_caches()
+	if not cache_is_fresh() then
+		schedule_recent_refresh()
+	end
+	if cx then
+		sync_live_agents_now(cx)
+	end
+	tern.chrome.refresh()
+end)
+
+tern.on("unload", function()
+	for pid, child in pairs(active_scan_children) do
+		pcall(function()
+			child:kill("terminate")
+		end)
+		active_scan_children[pid] = nil
+	end
+	recent_scan_running = false
+	if recent_refresh_timer then
+		pcall(function()
+			recent_refresh_timer:cancel()
+		end)
+		recent_refresh_timer = nil
+	end
+	if sync_timer then
+		pcall(function()
+			sync_timer:cancel()
+		end)
+		sync_timer = nil
+	end
 end)
 
 tern.on("agent_state", function(_ev, _cx)
@@ -650,6 +793,7 @@ end)
 
 tern.on("agent_finished", function(_ev, _cx)
 	schedule_live_sync()
+	schedule_recent_refresh()
 end)
 
 tern.on("pane_created", function(_ev, _cx)
@@ -799,36 +943,26 @@ tern.carly.export("recent", {
 }, function(limit, _cx, call)
 	local n = (type(limit) == "number" and limit > 0) and math.min(math.floor(limit), 100) or 20
 	reload_caches()
-	if #cached_recent > 0 and n <= #cached_recent then
+	if #cached_recent > 0 and n <= #cached_recent and cache_is_fresh() then
 		local out = {}
 		for i = 1, math.min(n, #cached_recent) do
 			out[i] = enrich_session(cached_recent[i])
 		end
 		return tern.json.array(out)
 	end
-	tern.process.run(
-		{ "node", DIR .. "/scan.js" },
-		{ env = { TERN_PLUGIN_DATA = DATA_DIR }, timeout_ms = 25000 },
-		function(r)
-			if call.cancelled then return end
-			if r.status ~= 0 then
-				call:fail("scan failed: " .. (r.stderr or ""):sub(1, 200))
-				return
-			end
-			local okj, rows = pcall(tern.json.decode, r.stdout)
-			if not okj or type(rows) ~= "table" then
-				call:fail("scan returned invalid JSON")
-				return
-			end
-			table.sort(rows, function(a, b) return (a.time or 0) > (b.time or 0) end)
-			reload_caches()
-			local out = {}
-			for i = 1, math.min(n, #rows) do
-				out[i] = enrich_session(rows[i])
-			end
-			call:reply(tern.json.array(out))
+	scan_recent_stream(n, nil, function(rows, err, _cx)
+		if call.cancelled then return end
+		if err or not rows then
+			call:fail("scan failed: " .. (err or "unknown error"))
+			return
 		end
-	)
+		reload_caches()
+		local out = {}
+		for i = 1, math.min(n, #rows) do
+			out[i] = enrich_session(rows[i])
+		end
+		call:reply(tern.json.array(out))
+	end)
 	return call:wait(30000)
 end)
 
@@ -838,42 +972,35 @@ tern.carly.export("search", {
 }, function(query, agent, _cx, call)
 	local q = trim(type(query) == "string" and query or ""):lower()
 	local ag = (type(agent) == "string" and trim(agent) ~= "") and trim(agent):lower() or nil
-	tern.process.run(
-		{ "node", DIR .. "/scan.js" },
-		{ env = { TERN_PLUGIN_DATA = DATA_DIR }, timeout_ms = 25000 },
-		function(r)
-			if call.cancelled then return end
-			if r.status ~= 0 then
-				call:fail("scan failed: " .. (r.stderr or ""):sub(1, 200))
-				return
-			end
-			local okj, rows = pcall(tern.json.decode, r.stdout)
-			if not okj or type(rows) ~= "table" then
-				call:fail("scan returned invalid JSON")
-				return
-			end
-			reload_caches()
-			table.sort(rows, function(a, b) return (a.time or 0) > (b.time or 0) end)
-			local out = {}
-			for _, s in ipairs(rows) do
-				if not ag or (s.agent or ""):lower() == ag then
-					local en = enrich_session(s)
-					local matched = true
-					if q ~= "" then
-						local hay = ((en.alias or "") .. " " .. en.title .. " " .. en.cwd .. " " .. en.agent .. " " .. table.concat(en.tags, " ")):lower()
-						for word in q:gmatch("%S+") do
-							if not hay:find(word, 1, true) then matched = false; break end
-						end
-					end
-					if matched then
-						out[#out + 1] = en
-						if #out >= 40 then break end
-					end
-				end
-			end
-			call:reply(tern.json.array(out))
+	reload_caches()
+	local function matches(s: any): boolean
+		if ag and (s.agent or ""):lower() ~= ag then
+			return false
 		end
-	)
+		if q == "" then
+			return true
+		end
+		local en = enrich_session(s)
+		local hay = ((en.alias or "") .. " " .. en.title .. " " .. en.cwd .. " " .. en.agent .. " " .. table.concat(en.tags, " ")):lower()
+		for word in q:gmatch("%S+") do
+			if not hay:find(word, 1, true) then
+				return false
+			end
+		end
+		return true
+	end
+	scan_recent_stream(40, matches, function(rows, err, _cx)
+		if call.cancelled then return end
+		if err or not rows then
+			call:fail("scan failed: " .. (err or "unknown error"))
+			return
+		end
+		local out = {}
+		for _, s in ipairs(rows) do
+			out[#out + 1] = enrich_session(s)
+		end
+		call:reply(tern.json.array(out))
+	end)
 	return call:wait(30000)
 end)
 

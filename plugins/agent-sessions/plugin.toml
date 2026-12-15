@@ -1,7 +1,7 @@
 schema = 1
 id = "agent-sessions"
 name = "Agent Sessions"
-version = "0.5.0"
+version = "0.5.1"
 description = "Browse Claude Code, Antigravity, Pi, omp and Carly session histories; resume live or past sessions, inspect transcripts, tag and manage them safely."
 host = "host.luau"
 window = "window.luau"

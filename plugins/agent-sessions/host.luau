@@ -4,7 +4,7 @@ local DATA_DIR = tern.plugin.data
 
 local PAGE_SIZE = 60
 local WIDE_COLS = 110
-local ACTIVE_MTIME_MS = 60000
+local ACTIVE_MTIME_MS = 10 * 60 * 1000
 local RECENT_CACHE_MAX = 40
 local SAFE_ID = "^[%w%-_%.]+$"
 
@@ -202,6 +202,7 @@ local function persist_recent_cache(rows: { any })
 		}
 	end
 	pcall(tern.kv.set, "recent_sessions", tern.json.array(top))
+	pcall(tern.kv.set, "recent_at", os.time())
 end
 
 local function tags_of(state: any, s: any): { alias: string, tags: { string } }
@@ -672,8 +673,26 @@ local function maybe_migrate_tags_db(state: any, cx: BlockCx)
 	end)
 end
 
-local function open_delete_modal(state: any, targets: { any })
-	if #targets == 0 then return end
+local function open_delete_modal(state: any, targets: { any }, cx: BlockCx?)
+	local deletable = {}
+	local skipped = 0
+	for _, s in ipairs(targets) do
+		if s.agent == "carly" then
+			skipped += 1
+		else
+			deletable[#deletable + 1] = s
+		end
+	end
+	if #deletable == 0 then
+		if cx and skipped > 0 then
+			cx:toast("info", "Carly sessions are read-only here")
+		end
+		return
+	end
+	if cx and skipped > 0 then
+		cx:toast("info", "Skipped " .. tostring(skipped) .. " read-only Carly session(s)")
+	end
+	targets = deletable
 	sync_kv_into_state(state)
 	local live_map = compute_live_map(state)
 	local now_ms = os.time() * 1000
@@ -684,7 +703,7 @@ local function open_delete_modal(state: any, targets: { any })
 		if live_map[k] then
 			warnings[#warnings + 1] = name .. " is currently open in pane #" .. tostring(live_map[k].pane)
 		elseif s.time and s.time > 0 and (now_ms - s.time) >= 0 and (now_ms - s.time) < ACTIVE_MTIME_MS then
-			warnings[#warnings + 1] = name .. " was modified less than 60s ago"
+			warnings[#warnings + 1] = name .. " was modified in the last 10 minutes"
 		end
 	end
 	state.confirm_delete = {
@@ -797,6 +816,7 @@ local function execute_delete(state: any, cx: BlockCx)
 							end
 						end
 						pcall(tern.kv.set, "recent_sessions", tern.json.array(kept_recent))
+						pcall(tern.kv.set, "recent_at", os.time())
 					end
 				end
 
@@ -891,7 +911,9 @@ local function row_context_menu(state: any, s: any, live: any): { any }
 		items[#items + 1] = { id = "hide=" .. k, label = "Hide", icon = "eye-off" }
 	end
 	items[#items + 1] = "-"
-	items[#items + 1] = { id = "ask-delete=" .. k, label = "Delete…", icon = "trash", danger = true }
+	if s.agent ~= "carly" then
+		items[#items + 1] = { id = "ask-delete=" .. k, label = "Delete…", icon = "trash", danger = true }
+	end
 	items[#items + 1] = { id = "copy", hidden = true }
 	return items
 end
@@ -1110,10 +1132,12 @@ local function build_detail_panel(state: any, s: any, live_map: { [string]: any 
 			key = "d-tags", icon = "tag", size = "sm", variant = "quiet",
 			actions = { click = "tags=" .. k },
 		})
-		action_btns[#action_btns + 1] = ui.button("Delete", {
-			key = "d-del", icon = "trash", size = "sm", variant = "danger",
-			actions = { click = "ask-delete=" .. k },
-		})
+		if s.agent ~= "carly" then
+			action_btns[#action_btns + 1] = ui.button("Delete", {
+				key = "d-del", icon = "trash", size = "sm", variant = "danger",
+				actions = { click = "ask-delete=" .. k },
+			})
+		end
 		kids[#kids + 1] = ui.node("row", { key = "dacts", gap = "xs", wrap = true }, action_btns)
 	end
 
@@ -1253,7 +1277,9 @@ local function build_dock(state: any, cx: BlockCx, wide: boolean, total_items: n
 			btns[#btns + 1] = ui.button("Continue in Carly", { key = "carly", icon = "sparkle", size = "sm", variant = "quiet", actions = { click = "carly=" .. k } })
 			btns[#btns + 1] = ui.button("Rename", { key = "rename", icon = "pen", size = "sm", variant = "quiet", actions = { click = "rename=" .. k } })
 			btns[#btns + 1] = ui.button("Tags", { key = "tags", icon = "tag", size = "sm", variant = "quiet", actions = { click = "tags=" .. k } })
-			btns[#btns + 1] = ui.button("Delete", { key = "del", icon = "trash", size = "sm", variant = "danger", actions = { click = "ask-delete=" .. k } })
+			if s.agent ~= "carly" then
+				btns[#btns + 1] = ui.button("Delete", { key = "del", icon = "trash", size = "sm", variant = "danger", actions = { click = "ask-delete=" .. k } })
+			end
 			return ui.col({ ui.node("row", { key = "detail-bar", gap = "xs", wrap = true, align = "center" }, btns) })
 		end
 	end
@@ -1926,7 +1952,7 @@ local block_def: BlockDef<any> = {
 			for _, s in ipairs(filtered_items(state)) do
 				if state.selected[key_of(s)] then targets[#targets + 1] = s end
 			end
-			open_delete_modal(state, targets)
+			open_delete_modal(state, targets, cx)
 			return
 		elseif act == "cancel-delete" then
 			if state.confirm_delete and not state.confirm_delete.deleting then
@@ -1998,7 +2024,7 @@ local block_def: BlockDef<any> = {
 			ensure_transcript(state, cx)
 			cx:toast("info", "Session restored", short_title(label_of(state, s)))
 		elseif act == "ask-delete" then
-			open_delete_modal(state, { s })
+			open_delete_modal(state, { s }, cx)
 		end
 	end,
 
@@ -2014,6 +2040,10 @@ local block_def: BlockDef<any> = {
 			collapsed = state.collapsed,
 			sel_key = state.sel_key,
 		}
+	end,
+
+	unmount = function(state, _cx)
+		stop_scan(state)
 	end,
 }
 

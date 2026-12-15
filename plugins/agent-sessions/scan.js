@@ -10,7 +10,7 @@ const NDJSON = args.includes('--ndjson');
 const home = process.env.USERPROFILE || process.env.HOME || os.homedir();
 const pluginDataDir = process.env.TERN_PLUGIN_DATA || '';
 const cachePath = pluginDataDir ? path.join(pluginDataDir, 'scan-cache.json') : '';
-const CACHE_VERSION = 1;
+const CACHE_VERSION = 2;
 const HEAD_BYTES = 262144;
 const TAIL_BYTES = 131072;
 
@@ -138,6 +138,9 @@ function ompReadLines(text, acc) {
     if (!line) continue;
     let o; try { o = JSON.parse(line); } catch { continue; }
     if (o.type === 'title' && o.title) {
+      const t = clean(o.title);
+      if (t) acc.explicitTitle = t;
+    } else if (o.type === 'title_change' && o.title) {
       const t = clean(o.title);
       if (t) acc.explicitTitle = t;
     } else if (o.type === 'session') {
@@ -269,6 +272,9 @@ function claudeReadLines(text, acc) {
     if ((o.type === 'custom-title' || o.type === 'title') && typeof (o.customTitle || o.title) === 'string') {
       const ct = clean(o.customTitle || o.title);
       if (ct) acc.customTitle = ct;
+    } else if (o.type === 'ai-title' && typeof o.aiTitle === 'string') {
+      const at = clean(o.aiTitle);
+      if (at) acc.aiTitle = at;
     } else if (o.type === 'summary' && typeof o.summary === 'string') {
       const s = clean(o.summary);
       if (s) acc.summary = s;
@@ -282,37 +288,39 @@ function claudeReadLines(text, acc) {
 function claudeMeta(p, size) {
   const head = headText(p, HEAD_BYTES);
   if (head === null) return null;
-  const acc = { cwd: '', customTitle: '', summary: '', firstUser: '' };
+  const acc = { cwd: '', customTitle: '', aiTitle: '', summary: '', firstUser: '' };
   claudeReadLines(head, acc);
   if (size > HEAD_BYTES) {
     const tail = tailText(p, TAIL_BYTES, size);
     if (tail === null) return null;
     claudeReadLines(tail, acc);
   }
-  if (size > HEAD_BYTES && size <= 2 * 1024 * 1024 && (!acc.cwd || !acc.customTitle)) {
+  if (size > HEAD_BYTES && size <= 2 * 1024 * 1024 && (!acc.cwd || (!acc.customTitle && !acc.aiTitle))) {
     const full = readFullText(p);
     if (full === null) return null;
     if (!acc.cwd || !acc.firstUser) {
-      const fullAcc = { cwd: '', customTitle: '', summary: '', firstUser: '' };
+      const fullAcc = { cwd: '', customTitle: '', aiTitle: '', summary: '', firstUser: '' };
       claudeReadLines(full, fullAcc);
       acc.cwd = fullAcc.cwd || acc.cwd;
       acc.customTitle = fullAcc.customTitle || acc.customTitle;
+      acc.aiTitle = fullAcc.aiTitle || acc.aiTitle;
       acc.summary = fullAcc.summary || acc.summary;
       acc.firstUser = fullAcc.firstUser || acc.firstUser;
-    } else if (full.includes('"custom-title"') || full.includes('"summary"') || full.includes('"title"')) {
-      const titleAcc = { cwd: acc.cwd, customTitle: '', summary: '', firstUser: acc.firstUser };
+    } else if (full.includes('"custom-title"') || full.includes('"ai-title"') || full.includes('"summary"') || full.includes('"title"')) {
+      const titleAcc = { cwd: acc.cwd, customTitle: '', aiTitle: '', summary: '', firstUser: acc.firstUser };
       for (const line of full.split('\n')) {
         if (!line) continue;
-        if (!line.includes('"custom-title"') && !line.includes('"summary"') && !line.includes('"title"')) continue;
+        if (!line.includes('"custom-title"') && !line.includes('"ai-title"') && !line.includes('"summary"') && !line.includes('"title"')) continue;
         claudeReadLines(line, titleAcc);
       }
       acc.customTitle = titleAcc.customTitle || acc.customTitle;
+      acc.aiTitle = titleAcc.aiTitle || acc.aiTitle;
       acc.summary = titleAcc.summary || acc.summary;
     }
   }
   return {
     cwd: normalizeCwd(acc.cwd),
-    title: acc.customTitle || acc.summary || acc.firstUser || '',
+    title: acc.customTitle || acc.aiTitle || acc.summary || acc.firstUser || '',
   };
 }
 

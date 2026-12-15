@@ -182,13 +182,7 @@ function deleteOne(item) {
       safeRm(root, file, errors);
     }
   } else if (agent === 'carly') {
-    const root = carlySessionsDir();
-    if (!root || !within(root, file) || !/\.jsonl$/i.test(file)) {
-      errors.push('session path is outside the Carly store');
-    } else {
-      safeRm(root, file, errors);
-      safeRm(root, file.replace(/\.jsonl$/i, ''), errors);
-    }
+    errors.push('Carly sessions are read-only');
   } else if (agent === 'omp') {
     const root = path.join(home, '.omp', 'agent', 'sessions');
     if (!within(root, file) || !/\.jsonl$/i.test(file)) {
