@@ -63,6 +63,12 @@ Customize Bosquejo's surface and preview drawer live from the Command Palette. S
 
 To rename or delete a folder, right-click a folder card header or child module and choose **Rename…** or **Delete…** from its context menu.
 
+## Mouse actions
+
+- **Click** a file row to select it and open its preview (in the right split on wide panes, or in the slide-over drawer on narrow panes).
+- **Double-click** a file row to open it directly in a separate pane beside Bosquejo without flashing or leaving the narrow preview drawer open.
+- **Right-click** a file row, folder card header, or child module to open its context menu.
+
 ## Rename and two-step delete safety
 
 Rename opens Tern's native prompt prefilled with the current name. Press `F2` to rename the selected file, or right-click any non-root folder card and choose **Rename…**. Before writing to disk, both `src/window.luau` and `helpers/fileops.js` reject empty names, path separators, `.`, `..`, existing sibling collisions, and any path outside the opened root.

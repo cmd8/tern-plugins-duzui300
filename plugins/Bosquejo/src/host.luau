@@ -14,6 +14,7 @@ local SCAN_TIMEOUT_MS = 30000
 local FILEOP_TIMEOUT_MS = 15000
 local PREVIEW_CACHE_CAP = 32
 local PREVIEW_DEBOUNCE_MS = 120
+local NARROW_DRAWER_DELAY_MS = 260
 local FOCUS_COOLDOWN_MS = 1500
 
 local EXT_LANG: { [string]: string } = {
@@ -838,6 +839,14 @@ local function clear_preview_cache(state: any)
 	state.preview_cache_order = {}
 end
 
+local function cancel_pending_drawer(state: any)
+	if state.pending_drawer_timer then
+		cancel_timer(state, state.pending_drawer_timer)
+		state.pending_drawer_timer = nil
+	end
+	state.pending_drawer_path = nil
+end
+
 local function cancel_preview_debounce(state: any)
 	if state.preview_debounce_timer then
 		cancel_timer(state, state.preview_debounce_timer)
@@ -846,6 +855,7 @@ local function cancel_preview_debounce(state: any)
 end
 
 local function stop_preview(state: any)
+	cancel_pending_drawer(state)
 	cancel_preview_debounce(state)
 	if state.preview_child then
 		kill_child(state, state.preview_child)
@@ -854,7 +864,16 @@ local function stop_preview(state: any)
 	state.preview_loading = false
 end
 
+local function dismiss_narrow_drawer(state: any)
+	cancel_pending_drawer(state)
+	if state.narrow_preview_open then
+		state.narrow_preview_open = false
+		stop_preview(state)
+	end
+end
+
 local function clear_selection(state: any)
+	cancel_pending_drawer(state)
 	stop_preview(state)
 	state.preview_seq += 1
 	state.selected_path = nil
@@ -935,8 +954,28 @@ local function load_preview(state: any, cx: BlockCx, rel_path: string, force: bo
 end
 
 local function select_file(state: any, cx: BlockCx, rel_path: string, open_drawer_if_narrow: boolean)
+	local narrow = (cx.cols or 80) < WIDE_COLS
+	if open_drawer_if_narrow and narrow and not state.narrow_preview_open then
+		cancel_pending_drawer(state)
+		state.selected_path = rel_path
+		state.pending_drawer_path = rel_path
+		state.pending_drawer_timer = track_timer(state, NARROW_DRAWER_DELAY_MS, function()
+			state.pending_drawer_timer = nil
+			local target = state.pending_drawer_path
+			state.pending_drawer_path = nil
+			if not target or state.selected_path ~= target or not pane_alive(cx.pane) or state.modal ~= nil or (cx.cols or 80) >= WIDE_COLS then
+				return
+			end
+			state.narrow_preview_open = true
+			load_preview(state, cx, target, false)
+			cx:render()
+		end)
+		return
+	end
+
+	cancel_pending_drawer(state)
 	state.selected_path = rel_path
-	if open_drawer_if_narrow and (cx.cols or 80) < WIDE_COLS then
+	if open_drawer_if_narrow and narrow then
 		state.narrow_preview_open = true
 	end
 	load_preview(state, cx, rel_path, false)
@@ -2592,6 +2631,8 @@ local block_def: BlockDef<any> = {
 			last_wide = (cx.cols or 80) >= WIDE_COLS,
 			selected_path = nil,
 			narrow_preview_open = false,
+			pending_drawer_timer = nil,
+			pending_drawer_path = nil,
 			preview = nil,
 			preview_tab = "primary",
 			preview_loading = false,
@@ -2744,6 +2785,7 @@ local block_def: BlockDef<any> = {
 		elseif k.name == "enter" then
 			local target = selected_visible_path(state)
 			if target then
+				dismiss_narrow_drawer(state)
 				open_file_link(state, cx, target, "beside")
 				return true
 			end
@@ -2751,6 +2793,7 @@ local block_def: BlockDef<any> = {
 		elseif k.name == "space" and no_mod then
 			local target = selected_visible_path(state)
 			if target then
+				dismiss_narrow_drawer(state)
 				open_file_link(state, cx, target, "glimpse")
 				return true
 			end
@@ -2770,8 +2813,8 @@ local block_def: BlockDef<any> = {
 			end
 			return false
 		elseif k.name == "escape" then
-			if state.narrow_preview_open then
-				state.narrow_preview_open = false
+			if state.narrow_preview_open or state.pending_drawer_timer ~= nil then
+				dismiss_narrow_drawer(state)
 				return true
 			elseif state.query ~= "" then
 				state.query = ""
@@ -2851,6 +2894,7 @@ local block_def: BlockDef<any> = {
 		blur_search()
 
 		if act == "drill" or act == "drill-to" then
+			cancel_pending_drawer(state)
 			set_drill_path(state, val)
 			if is_filtered_mode(state) then
 				state.query = ""
@@ -2860,6 +2904,7 @@ local block_def: BlockDef<any> = {
 			ensure_selection_for_view(state, cx, nil, true)
 			return
 		elseif act == "drill-clear" then
+			cancel_pending_drawer(state)
 			set_drill_path(state, val)
 			state.query = ""
 			state.search_cursor = 0
@@ -2867,6 +2912,7 @@ local block_def: BlockDef<any> = {
 			ensure_selection_for_view(state, cx, nil, true)
 			return
 		elseif act == "drill-up" then
+			cancel_pending_drawer(state)
 			if state.drill_path ~= "" then
 				set_drill_path(state, parent_dir(state.drill_path))
 				ensure_selection_for_view(state, cx, nil, true)
@@ -2883,7 +2929,7 @@ local block_def: BlockDef<any> = {
 			end
 			return
 		elseif act == "close-preview" then
-			state.narrow_preview_open = false
+			dismiss_narrow_drawer(state)
 			return
 		elseif act == "expand-card" and val ~= "" then
 			state.expanded_cards[val] = (not state.expanded_cards[val]) or nil
@@ -2913,6 +2959,7 @@ local block_def: BlockDef<any> = {
 			}))
 			return
 		elseif act == "set-root" and val ~= "" then
+			cancel_pending_drawer(state)
 			local norm = normalize_root(val)
 			if norm ~= "" then
 				clear_selection(state)
@@ -2931,12 +2978,15 @@ local block_def: BlockDef<any> = {
 			end
 			return
 		elseif act == "open-beside" and val ~= "" then
+			dismiss_narrow_drawer(state)
 			open_file_link(state, cx, val, "beside")
 			return
 		elseif act == "open-tab" and val ~= "" then
+			dismiss_narrow_drawer(state)
 			open_file_link(state, cx, val, "tab")
 			return
 		elseif act == "glimpse" and val ~= "" then
+			dismiss_narrow_drawer(state)
 			open_file_link(state, cx, val, "glimpse")
 			return
 		elseif act == "open-terminal" then
