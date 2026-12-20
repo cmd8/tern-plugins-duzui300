@@ -1,0 +1,15 @@
+schema = 1
+id = "bosquejo"
+name = "Bosquejo"
+version = "0.1.0"
+description = "Spatial drill-down directory explorer with nested skeleton cards, Git priority, native instant preview, rename, and double-confirmed delete."
+icon = "layers"
+host = "src/host.luau"
+window = "src/window.luau"
+styles = ["styles/bosquejo.css"]
+
+[[blocks]]
+id = "explorer"
+title = "Bosquejo"
+icon = "layers"
+palette = true
