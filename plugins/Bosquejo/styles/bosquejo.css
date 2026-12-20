@@ -183,6 +183,10 @@
 	border-color: var(--bq-warn-border);
 }
 
+.sf-main[data-surface='plugin.bosquejo.explorer'] .bq-card-compact {
+	contain-intrinsic-size: auto 115px;
+}
+
 .sf-main[data-surface='plugin.bosquejo.explorer'] .bq-card-head {
 	align-items: center;
 	background: var(--fill-1);
@@ -387,6 +391,10 @@
 	margin-top: 0;
 	min-width: 0;
 	padding: 0 8px 8px;
+}
+
+.sf-main[data-surface='plugin.bosquejo.explorer'] .bq-chips-compact {
+	padding: 0;
 }
 
 .sf-main[data-surface='plugin.bosquejo.explorer'] .bq-chip {

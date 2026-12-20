@@ -4,6 +4,7 @@ local DIR = tern.plugin.dir
 local WIDE_COLS = 115
 local SUB_CLAMP = 5
 local CHIP_CLAMP = 6
+local COMPACT_CHIP_CLAMP = 8
 local LEAF_CLAMP = 7
 local DIRECT_STRIP_CLAMP = 3
 local SEARCH_CARD_CAP = 40
@@ -556,7 +557,40 @@ local function resolve_drill_node(snapshot: Snapshot, drill_path: string): (DirN
 	return snapshot.nodes[""], ""
 end
 
-local function browse_projection(snapshot: Snapshot, drill_path: string, expanded_cards: { [string]: boolean }): Projection
+local function is_card_collapsed(state: any, card_key: string, card_kind: string): boolean
+	if state.card_overrides and state.card_overrides[card_key] ~= nil then
+		return state.card_overrides[card_key] == true
+	end
+	if card_kind == "current" then
+		return false
+	end
+	return state.compact_cards == true
+end
+
+local function toggle_card_collapse(state: any, card_key: string, card_kind: string)
+	local next_val = not is_card_collapsed(state, card_key, card_kind)
+	local default_val = (card_kind ~= "current") and (state.compact_cards == true)
+	state.card_overrides[card_key] = if next_val == default_val then nil else next_val
+	state.collapse_ver = (state.collapse_ver or 0) + 1
+end
+
+local function file_preview_summary(files: { FileEntry }): string
+	if #files == 0 then
+		return "Empty folder"
+	end
+	local names: { string } = {}
+	local shown = math.min(#files, 3)
+	for i = 1, shown do
+		names[i] = files[i].name
+	end
+	local summary = table.concat(names, " · ")
+	if #files > 3 then
+		summary = summary .. "  +" .. tostring(#files - 3)
+	end
+	return summary
+end
+
+local function browse_projection(state: any, snapshot: Snapshot, drill_path: string, expanded_cards: { [string]: boolean }): Projection
 	local curr, resolved_path = resolve_drill_node(snapshot, drill_path)
 	local cards: { BrowseCard } = {}
 	local visible_files: { FileEntry } = {}
@@ -573,10 +607,12 @@ local function browse_projection(snapshot: Snapshot, drill_path: string, expande
 			files = curr.files,
 			unclamped = is_leaf_focus,
 		}
-		local limit = (is_leaf_focus or expanded_cards[ckey]) and #curr.files or math.min(#curr.files, LEAF_CLAMP)
-		for i = 1, limit do
-			visible_files[#visible_files + 1] = curr.files[i]
-			row_count += 1
+		if not is_card_collapsed(state, ckey, "current") then
+			local limit = (is_leaf_focus or expanded_cards[ckey]) and #curr.files or math.min(#curr.files, LEAF_CLAMP)
+			for i = 1, limit do
+				visible_files[#visible_files + 1] = curr.files[i]
+				row_count += 1
+			end
 		end
 	end
 
@@ -593,10 +629,12 @@ local function browse_projection(snapshot: Snapshot, drill_path: string, expande
 					files = cnode.files,
 					unclamped = false,
 				}
-				local direct_limit = math.min(#cnode.files, DIRECT_STRIP_CLAMP)
-				for i = 1, direct_limit do
-					visible_files[#visible_files + 1] = cnode.files[i]
-					row_count += 1
+				if not is_card_collapsed(state, cnode.path, "nonleaf") then
+					local direct_limit = math.min(#cnode.files, DIRECT_STRIP_CLAMP)
+					for i = 1, direct_limit do
+						visible_files[#visible_files + 1] = cnode.files[i]
+						row_count += 1
+					end
 				end
 			else
 				cards[#cards + 1] = {
@@ -607,10 +645,12 @@ local function browse_projection(snapshot: Snapshot, drill_path: string, expande
 					files = cnode.files,
 					unclamped = false,
 				}
-				local limit = expanded_cards[cnode.path] and #cnode.files or math.min(#cnode.files, LEAF_CLAMP)
-				for i = 1, limit do
-					visible_files[#visible_files + 1] = cnode.files[i]
-					row_count += 1
+				if not is_card_collapsed(state, cnode.path, "leaf") then
+					local limit = expanded_cards[cnode.path] and #cnode.files or math.min(#cnode.files, LEAF_CLAMP)
+					for i = 1, limit do
+						visible_files[#visible_files + 1] = cnode.files[i]
+						row_count += 1
+					end
 				end
 			end
 		end
@@ -726,6 +766,7 @@ local function compute_projection(state: any): Projection
 	local query = state.query or ""
 	local git_only = state.git_only == true
 	local expanded_ver = state.expanded_ver or 0
+	local collapse_ver = state.collapse_ver or 0
 
 	local cached = state._proj_cache
 	if cached
@@ -734,6 +775,7 @@ local function compute_projection(state: any): Projection
 		and cached.query == query
 		and cached.git_only == git_only
 		and cached.expanded_ver == expanded_ver
+		and cached.collapse_ver == collapse_ver
 	then
 		return cached.proj
 	end
@@ -755,7 +797,7 @@ local function compute_projection(state: any): Projection
 		if is_filtered_mode(state) then
 			proj = search_projection(snap, resolved, query, git_only, state.expanded_cards)
 		else
-			proj = browse_projection(snap, resolved, state.expanded_cards)
+			proj = browse_projection(state, snap, resolved, state.expanded_cards)
 		end
 	end
 
@@ -765,6 +807,7 @@ local function compute_projection(state: any): Projection
 		query = query,
 		git_only = git_only,
 		expanded_ver = expanded_ver,
+		collapse_ver = collapse_ver,
 		proj = proj,
 	}
 	return proj
@@ -1421,13 +1464,20 @@ local function execute_delete(state: any, cx: BlockCx)
 	)
 end
 
-local function folder_context_menu(node: DirNode): { any }
-	local items: { any } = {
-		{ id = "drill=" .. node.path, label = "Open folder", icon = "folder" },
-		{ id = "open-terminal=" .. node.path, label = "Open terminal here", icon = "terminal" },
-		{ id = "copy-path=" .. node.path, label = "Copy absolute path", icon = "copy" },
-		{ id = "copy-rel=" .. node.path, label = "Copy relative path", icon = "copy" },
-	}
+local function folder_context_menu(node: DirNode, collapse_key: string?, collapsed: boolean?): { any }
+	local items: { any } = {}
+	if collapse_key ~= nil then
+		items[#items + 1] = {
+			id = "toggle-card-collapse=" .. collapse_key,
+			label = collapsed and "Expand card" or "Collapse card",
+			icon = "layers",
+		}
+		items[#items + 1] = "-"
+	end
+	items[#items + 1] = { id = "drill=" .. node.path, label = "Open folder", icon = "folder" }
+	items[#items + 1] = { id = "open-terminal=" .. node.path, label = "Open terminal here", icon = "terminal" }
+	items[#items + 1] = { id = "copy-path=" .. node.path, label = "Copy absolute path", icon = "copy" }
+	items[#items + 1] = { id = "copy-rel=" .. node.path, label = "Copy relative path", icon = "copy" }
 	if node.path ~= "" then
 		items[#items + 1] = "-"
 		items[#items + 1] = { id = "ask-rename-dir=" .. node.path, label = "Rename…", icon = "pen" }
@@ -1664,20 +1714,8 @@ local function build_sub_block(snapshot: Snapshot, parent_node: DirNode, sub_col
 		end
 		chips_node = ui.el("div", { key = "chips", class = "bq-chips", role = "bq.chips" }, chips)
 	else
-		local preview_txt = "Empty folder"
-		if #snode.files > 0 then
-			local names: { string } = {}
-			local shown = math.min(#snode.files, 3)
-			for i = 1, shown do
-				names[i] = snode.files[i].name
-			end
-			preview_txt = table.concat(names, " · ")
-			if #snode.files > shown then
-				preview_txt = preview_txt .. "  +" .. tostring(#snode.files - shown)
-			end
-		end
 		main_kids[#main_kids + 1] = ui.el("div", { key = "prev", class = "bq-sub-preview", role = "bq.sub-preview" }, {
-			ui.text({ ui.span(preview_txt, "muted") }),
+			ui.text({ ui.span(file_preview_summary(snode.files), "muted") }),
 		})
 	end
 
@@ -1744,7 +1782,8 @@ local function build_card_shell(
 	dirty: boolean,
 	header: Node,
 	comp: { [string]: number }?,
-	body_kids: { Node }
+	body_kids: { Node },
+	compact: boolean?
 ): Node
 	local card_kids: { Node } = { header }
 	local comp_bar = build_comp_bar(comp)
@@ -1752,15 +1791,20 @@ local function build_card_shell(
 		card_kids[#card_kids + 1] = comp_bar
 	end
 	card_kids[#card_kids + 1] = ui.el("div", { key = "body", class = "bq-card-body", role = "bq.card-body" }, body_kids)
+	local cls = dirty and "bq-card bq-card-dirty" or "bq-card"
+	if compact == true then
+		cls = cls .. " bq-card-compact"
+	end
 	return ui.el("div", {
 		key = card_key,
-		class = dirty and "bq-card bq-card-dirty" or "bq-card",
+		class = cls,
 		role = "bq.card",
 	}, card_kids)
 end
 
 local function build_browse_card(state: any, snapshot: Snapshot, card: BrowseCard): Node
 	local node = card.node
+	local collapsed = is_card_collapsed(state, card.key, card.card_kind)
 
 	if card.card_kind == "current" then
 		local title_label = node.path == "" and (snapshot.rootName ~= "" and snapshot.rootName or "Current folder") or node.name
@@ -1779,9 +1823,25 @@ local function build_browse_card(state: any, snapshot: Snapshot, card: BrowseCar
 			dirty_direct,
 			1,
 			nil,
-			folder_context_menu(node),
+			folder_context_menu(node, card.key, collapsed),
 			node.path ~= "" and node.path or snapshot.root
 		)
+		if collapsed then
+			local body_kids: { Node } = {
+				ui.el("div", { key = "cfiles", class = "bq-sub-preview", role = "bq.compact-files" }, {
+					ui.text({ ui.span(file_preview_summary(card.files), "muted") }),
+				}),
+			}
+			if #card.files > 0 then
+				body_kids[#body_kids + 1] = build_expand_button(
+					"cexp",
+					"toggle-card-collapse=" .. card.key,
+					"Expand · " .. pluralize(#card.files, "file") .. " ▾",
+					"accent"
+				)
+			end
+			return build_card_shell("card:" .. card.key, dirty_direct > 0, header, files_composition(card.files), body_kids, true)
+		end
 		local body_kids = build_file_rows_body(state, card.files, "cf", LEAF_CLAMP, card.key, card.unclamped, "more file")
 		return build_card_shell("card:" .. card.key, dirty_direct > 0, header, files_composition(card.files), body_kids)
 	end
@@ -1798,9 +1858,64 @@ local function build_browse_card(state: any, snapshot: Snapshot, card: BrowseCar
 			cnode.dirtyCount,
 			#col.segs,
 			"drill=" .. cnode.path,
-			folder_context_menu(cnode),
+			folder_context_menu(cnode, card.key, collapsed),
 			cnode.path
 		)
+		if collapsed then
+			local body_kids: { Node } = {}
+			local chips: { Node } = {}
+			local chip_limit = math.min(#cnode.childPaths, COMPACT_CHIP_CLAMP)
+			for i = 1, chip_limit do
+				local sub_col = collapse_chain(snapshot.nodes, cnode.childPaths[i])
+				if sub_col then
+					local sub_node = sub_col.node
+					local sub_title = table.concat(sub_col.segs, "/")
+					local chip_kids: { Node } = {}
+					if sub_node.dirtyCount > 0 then
+						chip_kids[#chip_kids + 1] = ui.el("span", { key = "d", class = "bq-git-dot", role = "bq.dirty-dot" })
+					end
+					chip_kids[#chip_kids + 1] = ui.text({
+						ui.span(sub_title),
+						ui.span(" " .. tostring(sub_node.totalFiles), "muted mono"),
+					})
+					chips[#chips + 1] = ui.el("div", {
+						key = "cc:" .. sub_node.path,
+						class = sub_node.dirtyCount > 0 and "bq-chip bq-chip-dirty" or "bq-chip",
+						role = "bq.chip",
+						title = sub_node.path .. " (" .. pluralize(sub_node.totalFiles, "file") .. ")",
+						actions = { click = "drill=" .. sub_node.path },
+					}, chip_kids)
+				end
+			end
+			if #cnode.childPaths > COMPACT_CHIP_CLAMP then
+				local rem = #cnode.childPaths - COMPACT_CHIP_CLAMP
+				chips[#chips + 1] = ui.el("div", {
+					key = "cc-more",
+					class = "bq-chip bq-chip-more",
+					role = "bq.chip",
+					title = "Open " .. cnode.path,
+					actions = { click = "drill=" .. cnode.path },
+				}, {
+					ui.text({ ui.span("+" .. tostring(rem), "muted mono") }),
+				})
+			end
+			if #chips > 0 then
+				body_kids[#body_kids + 1] = ui.el("div", { key = "cchips", class = "bq-chips bq-chips-compact", role = "bq.chips" }, chips)
+			end
+			if #cnode.files > 0 then
+				body_kids[#body_kids + 1] = ui.el("div", { key = "cfiles", class = "bq-sub-preview", role = "bq.compact-files" }, {
+					ui.text({ ui.span(file_preview_summary(cnode.files), "muted") }),
+				})
+			end
+			local label = "Expand · " .. pluralize(#cnode.childPaths, "module")
+			if #cnode.files > 0 then
+				label = label .. ", " .. pluralize(#cnode.files, "file")
+			end
+			label = label .. " ▾"
+			body_kids[#body_kids + 1] = build_expand_button("cexp", "toggle-card-collapse=" .. card.key, label, "accent")
+			return build_card_shell("card:" .. cnode.path, cnode.dirtyCount > 0, header, cnode.composition, body_kids, true)
+		end
+
 		local body_kids: { Node } = {}
 
 		if #cnode.files > 0 then
@@ -1841,9 +1956,25 @@ local function build_browse_card(state: any, snapshot: Snapshot, card: BrowseCar
 		cnode.dirtyCount,
 		#col.segs,
 		"drill=" .. cnode.path,
-		folder_context_menu(cnode),
+		folder_context_menu(cnode, card.key, collapsed),
 		cnode.path
 	)
+	if collapsed then
+		local body_kids: { Node } = {
+			ui.el("div", { key = "cfiles", class = "bq-sub-preview", role = "bq.compact-files" }, {
+				ui.text({ ui.span(file_preview_summary(card.files), "muted") }),
+			}),
+		}
+		if #card.files > 0 then
+			body_kids[#body_kids + 1] = build_expand_button(
+				"cexp",
+				"toggle-card-collapse=" .. card.key,
+				"Expand · " .. pluralize(#card.files, "file") .. " ▾",
+				"accent"
+			)
+		end
+		return build_card_shell("card:" .. cnode.path, cnode.dirtyCount > 0, header, cnode.composition, body_kids, true)
+	end
 	local body_kids: { Node }
 	if #cnode.files == 0 then
 		body_kids = {
@@ -1927,6 +2058,16 @@ local function build_topbar(state: any): Node
 			on = state.show_hidden,
 			title = state.show_hidden and "Showing dotfiles (click to hide)" or "Show hidden dotfiles",
 			actions = { click = "toggle-hidden" },
+		}),
+		ui.button(state.compact_cards and "Compact: on" or "Compact", {
+			key = "compact-btn",
+			icon = "layers",
+			keys = { "c" },
+			size = "sm",
+			variant = state.compact_cards and "default" or "quiet",
+			on = state.compact_cards,
+			title = state.compact_cards and "Showing compact collapsed cards (c)" or "Collapse cards to compact module overview (c)",
+			actions = { click = "toggle-compact" },
 		}),
 		ui.button("Refresh", {
 			key = "refresh-btn",
@@ -2503,6 +2644,7 @@ local function build_dock(state: any): Node
 		ui.span("↵", "key"), ui.span(" open · ", "muted"),
 		ui.span("space", "key"), ui.span(" glimpse · ", "muted"),
 		ui.span("g", "key"), ui.span(" jump · ", "muted"),
+		ui.span("c", "key"), ui.span(" compact · ", "muted"),
 		ui.span("f2", "key"), ui.span(" rename · ", "muted"),
 		ui.span("d", "key"), ui.span(" delete · ", "muted"),
 		ui.span("⌫", "key"), ui.span(" up · ", "muted"),
@@ -2608,6 +2750,14 @@ local function parse_action_event(ev: UiEvent): (string, string)
 	return act, val
 end
 
+local function toggle_compact_mode(state: any, cx: BlockCx)
+	state.compact_cards = not state.compact_cards
+	state.card_overrides = {}
+	state.collapse_ver = (state.collapse_ver or 0) + 1
+	cancel_pending_drawer(state)
+	ensure_selection_for_view(state, cx, nil, true)
+end
+
 local block_def: BlockDef<any> = {
 	font = "sans",
 	features = { "edit" },
@@ -2621,6 +2771,9 @@ local block_def: BlockDef<any> = {
 			drill_path = (restore_saved and type(saved.drill_path) == "string") and saved.drill_path or "",
 			show_hidden = (restore_saved and saved.show_hidden == true) or false,
 			git_only = (restore_saved and saved.git_only == true) or false,
+			compact_cards = type(saved) == "table" and saved.compact_cards == true,
+			card_overrides = {},
+			collapse_ver = 0,
 			split_sizes = restore_saved and validate_split_sizes(saved.split_sizes) or { 0.60, 0.40 },
 			query = "",
 			search_cursor = 0,
@@ -2773,6 +2926,9 @@ local block_def: BlockDef<any> = {
 			return false
 		elseif k.name == "g" and no_mod then
 			trigger_pick_folder(state, cx)
+			return true
+		elseif k.name == "c" and no_mod then
+			toggle_compact_mode(state, cx)
 			return true
 		elseif k.name == "r" and no_mod then
 			clear_preview_cache(state)
@@ -2936,6 +3092,15 @@ local block_def: BlockDef<any> = {
 			state.expanded_ver = (state.expanded_ver or 0) + 1
 			ensure_selection_for_view(state, cx, nil, true)
 			return
+		elseif act == "toggle-compact" then
+			toggle_compact_mode(state, cx)
+			return
+		elseif act == "toggle-card-collapse" and val ~= "" then
+			local card_kind = val:sub(1, 12) == "__current__:" and "current" or "folder"
+			toggle_card_collapse(state, val, card_kind)
+			cancel_pending_drawer(state)
+			ensure_selection_for_view(state, cx, nil, true)
+			return
 		elseif act == "toggle-git" then
 			state.git_only = not state.git_only
 			ensure_selection_for_view(state, cx, nil, true)
@@ -2971,6 +3136,8 @@ local block_def: BlockDef<any> = {
 				state.git_only = false
 				state.expanded_cards = {}
 				state.expanded_ver = (state.expanded_ver or 0) + 1
+				state.card_overrides = {}
+				state.collapse_ver = (state.collapse_ver or 0) + 1
 				state.snapshot = nil
 				state.snapshot_sig = ""
 				state.last_scan_at = 0
@@ -3049,6 +3216,7 @@ local block_def: BlockDef<any> = {
 			drill_path = state.drill_path,
 			show_hidden = state.show_hidden,
 			git_only = state.git_only,
+			compact_cards = state.compact_cards,
 			split_sizes = state.split_sizes,
 		}
 	end,
