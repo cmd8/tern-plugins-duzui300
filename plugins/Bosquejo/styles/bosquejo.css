@@ -50,6 +50,18 @@
 	overflow: visible;
 }
 
+.sf-main[data-surface='plugin.bosquejo.explorer'] [data-role~='bq.nav'] .sf-buttons[data-variant='split'] > .sf-menu:last-child > .sf-menu-trigger.only-ic {
+	align-items: center;
+	display: inline-flex;
+	gap: 0;
+	justify-content: center;
+	padding: 0;
+}
+
+.sf-main[data-surface='plugin.bosquejo.explorer'] [data-role~='bq.nav'] .sf-buttons[data-variant='split'] > .sf-menu:last-child > .sf-menu-trigger.only-ic > span {
+	display: none;
+}
+
 .sf-main[data-surface='plugin.bosquejo.explorer'] .sf-split {
 	flex: 1 1 0;
 	height: 0;
