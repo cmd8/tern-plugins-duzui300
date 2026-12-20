@@ -1,3 +1,14 @@
+.sf-main[data-surface='plugin.bosquejo.explorer'],
+.sf-layer[data-surface='plugin.bosquejo.explorer'] {
+	--bq-accent-soft: var(--accent-tint, color-mix(in srgb, var(--accent) 12%, transparent));
+	--bq-accent-border: color-mix(in srgb, var(--accent) 45%, transparent);
+	--bq-warn-soft: var(--warn-tint, color-mix(in srgb, var(--warn) 10%, transparent));
+	--bq-warn-border: color-mix(in srgb, var(--warn) 48%, var(--l2));
+	--bq-sub-hover: color-mix(in srgb, var(--accent) 6%, var(--bg-5));
+	--bq-bad-soft: var(--bad-tint, color-mix(in srgb, var(--bad) 10%, transparent));
+	--bq-bad-border: color-mix(in srgb, var(--bad) 55%, transparent);
+}
+
 .sf-main[data-surface='plugin.bosquejo.explorer'] {
 	background: var(--bg-3);
 	display: flex;
@@ -113,40 +124,36 @@
 	background: var(--bg-4);
 	border: 1px solid var(--l2);
 	border-radius: 10px;
+	contain: layout style paint;
+	contain-intrinsic-size: auto 220px;
+	content-visibility: auto;
 	display: flex;
 	flex-direction: column;
 	min-width: 0;
-	overflow: hidden;
-	transition: border-color 140ms var(--ease, ease), box-shadow 140ms var(--ease, ease);
-}
-
-.sf-main[data-surface='plugin.bosquejo.explorer'] .bq-card:hover {
-	border-color: color-mix(in srgb, var(--accent) 55%, var(--l2));
 }
 
 .sf-main[data-surface='plugin.bosquejo.explorer'] .bq-card-dirty {
-	border-color: color-mix(in srgb, var(--warn) 48%, var(--l2));
-}
-
-.sf-main[data-surface='plugin.bosquejo.explorer'] .bq-card-dirty:hover {
-	border-color: color-mix(in srgb, var(--warn) 78%, var(--l2));
+	border-color: var(--bq-warn-border);
 }
 
 .sf-main[data-surface='plugin.bosquejo.explorer'] .bq-card-head {
 	align-items: center;
 	background: var(--fill-1);
 	border-bottom: 1px solid var(--l1);
-	cursor: pointer;
+	border-radius: 9px 9px 0 0;
 	display: flex;
 	gap: 8px;
 	justify-content: space-between;
 	min-width: 0;
 	padding: 8px 10px;
-	transition: background 120ms var(--ease, ease);
 }
 
-.sf-main[data-surface='plugin.bosquejo.explorer'] .bq-card-head:hover {
-	background: var(--accent-tint, color-mix(in srgb, var(--accent) 12%, transparent));
+.sf-main[data-surface='plugin.bosquejo.explorer'] .bq-card-head.sf-act {
+	cursor: pointer;
+}
+
+.sf-main[data-surface='plugin.bosquejo.explorer'] .bq-card-head.sf-act:hover {
+	background: var(--bq-accent-soft);
 }
 
 .sf-main[data-surface='plugin.bosquejo.explorer'] .bq-seg-parent {
@@ -165,8 +172,8 @@
 }
 
 .sf-main[data-surface='plugin.bosquejo.explorer'] .bq-chain-badge {
-	background: var(--accent-tint, color-mix(in srgb, var(--accent) 12%, transparent));
-	border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+	background: var(--bq-accent-soft);
+	border: 1px solid var(--bq-accent-border);
 	border-radius: 999px;
 	color: var(--accent);
 	flex: 0 0 auto;
@@ -246,18 +253,25 @@
 	background: var(--bg-5);
 	border: 1px solid var(--l1);
 	border-radius: 8px;
+	display: flex;
+	flex-direction: column;
+	gap: 0;
+	min-width: 0;
+	padding: 0;
+}
+
+.sf-main[data-surface='plugin.bosquejo.explorer'] .bq-sub-main {
+	border-radius: 7px;
 	cursor: pointer;
 	display: flex;
 	flex-direction: column;
 	gap: 5px;
 	min-width: 0;
 	padding: 8px;
-	transition: border-color 120ms var(--ease, ease), background 120ms var(--ease, ease);
 }
 
-.sf-main[data-surface='plugin.bosquejo.explorer'] .bq-sub:hover {
-	background: color-mix(in srgb, var(--accent) 6%, var(--bg-5));
-	border-color: color-mix(in srgb, var(--accent) 55%, var(--l2));
+.sf-main[data-surface='plugin.bosquejo.explorer'] .bq-sub-main:hover {
+	background: var(--bq-sub-hover);
 }
 
 .sf-main[data-surface='plugin.bosquejo.explorer'] .bq-sub-head {
@@ -323,8 +337,9 @@
 	flex-direction: row;
 	flex-wrap: wrap;
 	gap: 4px;
-	margin-top: 6px;
+	margin-top: 0;
 	min-width: 0;
+	padding: 0 8px 8px;
 }
 
 .sf-main[data-surface='plugin.bosquejo.explorer'] .bq-chip {
@@ -343,24 +358,23 @@
 	overflow: hidden;
 	padding: 2px 6px;
 	text-overflow: ellipsis;
-	transition: border-color 120ms var(--ease, ease), color 120ms var(--ease, ease), background 120ms var(--ease, ease);
 	white-space: nowrap;
 }
 
 .sf-main[data-surface='plugin.bosquejo.explorer'] .bq-chip:hover {
-	background: var(--accent-tint, color-mix(in srgb, var(--accent) 12%, transparent));
+	background: var(--bq-accent-soft);
 	border-color: var(--accent);
 	color: var(--accent);
 }
 
 .sf-main[data-surface='plugin.bosquejo.explorer'] .bq-chip-dirty {
-	background: var(--warn-tint, color-mix(in srgb, var(--warn) 10%, transparent));
-	border-color: color-mix(in srgb, var(--warn) 50%, var(--l2));
+	background: var(--bq-warn-soft);
+	border-color: var(--bq-warn-border);
 	color: var(--t1);
 }
 
 .sf-main[data-surface='plugin.bosquejo.explorer'] .bq-chip-dirty:hover {
-	background: var(--warn-tint-strong, color-mix(in srgb, var(--warn) 16%, transparent));
+	background: var(--warn-tint-strong);
 	border-color: var(--warn);
 	color: var(--warn);
 }
@@ -384,6 +398,7 @@
 
 .sf-main[data-surface='plugin.bosquejo.explorer'] .bq-file {
 	align-items: center;
+	border: 1px solid transparent;
 	border-radius: 6px;
 	cursor: pointer;
 	display: flex;
@@ -391,7 +406,6 @@
 	justify-content: space-between;
 	min-width: 0;
 	padding: 5px 8px;
-	transition: background 120ms var(--ease, ease), box-shadow 120ms var(--ease, ease);
 }
 
 .sf-main[data-surface='plugin.bosquejo.explorer'] .bq-file:hover {
@@ -399,8 +413,8 @@
 }
 
 .sf-main[data-surface='plugin.bosquejo.explorer'] .bq-file-active {
-	background: var(--accent-tint, color-mix(in srgb, var(--accent) 12%, transparent));
-	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 65%, transparent);
+	background: var(--bq-accent-soft);
+	border-color: var(--bq-accent-border);
 }
 
 .sf-main[data-surface='plugin.bosquejo.explorer'] .bq-file-name {
@@ -442,25 +456,25 @@
 
 .sf-main[data-surface='plugin.bosquejo.explorer'] .bq-git-m,
 .sf-layer[data-surface='plugin.bosquejo.explorer'] .bq-git-m {
-	background: var(--warn-tint-strong, color-mix(in srgb, var(--warn) 16%, transparent));
+	background: var(--warn-tint-strong);
 	color: var(--warn);
 }
 
 .sf-main[data-surface='plugin.bosquejo.explorer'] .bq-git-a,
 .sf-layer[data-surface='plugin.bosquejo.explorer'] .bq-git-a {
-	background: var(--ok-tint-strong, color-mix(in srgb, var(--ok) 16%, transparent));
+	background: var(--ok-tint-strong);
 	color: var(--ok);
 }
 
 .sf-main[data-surface='plugin.bosquejo.explorer'] .bq-git-u,
 .sf-layer[data-surface='plugin.bosquejo.explorer'] .bq-git-u {
-	background: var(--accent-tint-strong, color-mix(in srgb, var(--accent) 16%, transparent));
+	background: var(--accent-tint-strong);
 	color: var(--accent);
 }
 
 .sf-main[data-surface='plugin.bosquejo.explorer'] .bq-git-d,
 .sf-layer[data-surface='plugin.bosquejo.explorer'] .bq-git-d {
-	background: var(--bad-tint-strong, color-mix(in srgb, var(--bad) 16%, transparent));
+	background: var(--bad-tint-strong);
 	color: var(--bad);
 }
 
@@ -468,7 +482,6 @@
 .sf-layer[data-surface='plugin.bosquejo.explorer'] .bq-git-dot {
 	background: var(--warn);
 	border-radius: 999px;
-	box-shadow: 0 0 0 2px color-mix(in srgb, var(--warn) 24%, transparent);
 	display: inline-block;
 	flex: 0 0 auto;
 	height: 6px;
@@ -487,7 +500,6 @@
 	gap: 4px;
 	justify-content: center;
 	padding: 4px 8px;
-	transition: background 120ms var(--ease, ease), color 120ms var(--ease, ease), border-color 120ms var(--ease, ease);
 	width: 100%;
 }
 
@@ -531,8 +543,8 @@
 }
 
 .sf-layer[data-surface='plugin.bosquejo.explorer'] [data-role~='bq.del-step2'] {
-	background: var(--bad-tint, color-mix(in srgb, var(--bad) 10%, transparent));
-	border: 1px solid color-mix(in srgb, var(--bad) 55%, transparent);
+	background: var(--bq-bad-soft);
+	border: 1px solid var(--bq-bad-border);
 	border-radius: var(--r-ctl, 6px);
 	color: var(--bad);
 	display: flex;

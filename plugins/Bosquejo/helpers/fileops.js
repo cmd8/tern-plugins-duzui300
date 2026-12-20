@@ -14,10 +14,11 @@ const {
   fail,
 } = require("./common");
 
-const MAX_PREVIEW_BYTES = 256 * 1024;
+const MAX_PREVIEW_BYTES = 96 * 1024;
 const BINARY_PROBE_BYTES = 8 * 1024;
 const MAX_UNTRACKED_DIFF_BYTES = 64 * 1024;
 const GIT_TIMEOUT_MS = 3000;
+const TRACKED_DIFF_STATUSES = new Set(["M", "A", "D", "R"]);
 
 const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 
@@ -255,9 +256,37 @@ function countLines(text) {
   return text.charCodeAt(text.length - 1) === 10 ? count : count + 1;
 }
 
+function parsePreviewArgs(args) {
+  let noGit = false;
+  const positional = [];
+  let afterDoubleDash = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (!afterDoubleDash && arg === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && arg === "--no-git" && !noGit) {
+      if (positional.length === 0 || (positional.length === 2 && i === args.length - 1)) {
+        noGit = true;
+        continue;
+      }
+    }
+    positional.push(arg);
+  }
+
+  return { noGit, positional };
+}
+
 function handlePreview(args) {
-  const rootReal = resolveRoot(args[0]);
-  const target = resolveContainedTarget(rootReal, args[1], {
+  const { noGit, positional } = parsePreviewArgs(args);
+  if (positional.length > 2) {
+    fail("Unexpected extra arguments for preview");
+  }
+
+  const rootReal = resolveRoot(positional[0]);
+  const target = resolveContainedTarget(rootReal, positional[1], {
     forbidGit: false,
     followSymlink: true,
   });
@@ -311,15 +340,23 @@ function handlePreview(args) {
     }
   }
 
-  const gitInfo = queryGitForFile(rootReal, target.targetReal);
+  const gitInfo = noGit
+    ? { isGitRepo: false, status: null }
+    : queryGitForFile(rootReal, target.targetReal);
   let diff = null;
 
-  if (gitInfo.isGitRepo && shouldReadText && !isBinary) {
-    let rawDiff = runGitDiff(rootReal, ["diff", "--", target.targetReal]);
-    if (!rawDiff) {
-      rawDiff = runGitDiff(rootReal, ["diff", "--cached", "--", target.targetReal]);
-    }
-    if (!rawDiff && gitInfo.status === "U" && text !== null && stat.size <= MAX_UNTRACKED_DIFF_BYTES) {
+  if (gitInfo.isGitRepo && shouldReadText && !isBinary && gitInfo.status !== null) {
+    let rawDiff = "";
+    if (TRACKED_DIFF_STATUSES.has(gitInfo.status)) {
+      rawDiff = runGitDiff(rootReal, ["diff", "--", target.targetReal]);
+      if (!rawDiff) {
+        rawDiff = runGitDiff(rootReal, ["diff", "--cached", "--", target.targetReal]);
+      }
+    } else if (
+      gitInfo.status === "U" &&
+      text !== null &&
+      stat.size <= MAX_UNTRACKED_DIFF_BYTES
+    ) {
       rawDiff = synthesizeUntrackedDiff(target.relPath, text);
     }
     if (rawDiff) {

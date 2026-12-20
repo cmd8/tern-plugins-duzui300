@@ -12,6 +12,8 @@ local MENU_MAX_ITEMS = 64
 local PICK_MAX_DIRS = 200
 local SCAN_TIMEOUT_MS = 30000
 local FILEOP_TIMEOUT_MS = 15000
+local PREVIEW_CACHE_CAP = 32
+local PREVIEW_DEBOUNCE_MS = 120
 
 local EXT_LANG: { [string]: string } = {
 	ts = "ts",
@@ -717,10 +719,28 @@ local function search_projection(
 end
 
 local function compute_projection(state: any): Projection
-	if not state.snapshot then
-		return {
+	local snap = state.snapshot
+	local drill_path = state.drill_path or ""
+	local query = state.query or ""
+	local git_only = state.git_only == true
+	local expanded_ver = state.expanded_ver or 0
+
+	local cached = state._proj_cache
+	if cached
+		and cached.snap == snap
+		and cached.drill_path == drill_path
+		and cached.query == query
+		and cached.git_only == git_only
+		and cached.expanded_ver == expanded_ver
+	then
+		return cached.proj
+	end
+
+	local proj: Projection
+	if not snap then
+		proj = {
 			mode = is_filtered_mode(state) and "search" or "browse",
-			resolved_drill_path = state.drill_path or "",
+			resolved_drill_path = drill_path,
 			browse_cards = {},
 			search_cards = {},
 			omitted_cards = 0,
@@ -728,12 +748,24 @@ local function compute_projection(state: any): Projection
 			card_count = 0,
 			row_count = 0,
 		}
+	else
+		local _, resolved = resolve_drill_node(snap, drill_path)
+		if is_filtered_mode(state) then
+			proj = search_projection(snap, resolved, query, git_only, state.expanded_cards)
+		else
+			proj = browse_projection(snap, resolved, state.expanded_cards)
+		end
 	end
-	local _, resolved = resolve_drill_node(state.snapshot, state.drill_path)
-	if is_filtered_mode(state) then
-		return search_projection(state.snapshot, resolved, state.query, state.git_only, state.expanded_cards)
-	end
-	return browse_projection(state.snapshot, resolved, state.expanded_cards)
+
+	state._proj_cache = {
+		snap = snap,
+		drill_path = drill_path,
+		query = query,
+		git_only = git_only,
+		expanded_ver = expanded_ver,
+		proj = proj,
+	}
+	return proj
 end
 
 local function is_path_visible(proj: Projection, rel_path: string?): boolean
@@ -761,7 +793,59 @@ local function set_drill_path(state: any, raw_path: string)
 	end
 end
 
+local function cache_touch_order(order: { string }, rel_path: string)
+	for i = #order, 1, -1 do
+		if order[i] == rel_path then
+			table.remove(order, i)
+			break
+		end
+	end
+	order[#order + 1] = rel_path
+end
+
+local function cache_get_preview(state: any, rel_path: string): PreviewData?
+	local cache = state.preview_cache
+	if not cache then return nil end
+	local entry = cache[rel_path]
+	if not entry then return nil end
+	if state.preview_cache_order then
+		cache_touch_order(state.preview_cache_order, rel_path)
+	end
+	return entry
+end
+
+local function cache_put_preview(state: any, rel_path: string, preview_data: PreviewData)
+	if not state.preview_cache then
+		state.preview_cache = {}
+	end
+	if not state.preview_cache_order then
+		state.preview_cache_order = {}
+	end
+	state.preview_cache[rel_path] = preview_data
+	local order = state.preview_cache_order
+	cache_touch_order(order, rel_path)
+	while #order > PREVIEW_CACHE_CAP do
+		local oldest = table.remove(order, 1)
+		if oldest then
+			state.preview_cache[oldest] = nil
+		end
+	end
+end
+
+local function clear_preview_cache(state: any)
+	state.preview_cache = {}
+	state.preview_cache_order = {}
+end
+
+local function cancel_preview_debounce(state: any)
+	if state.preview_debounce_timer then
+		cancel_timer(state, state.preview_debounce_timer)
+		state.preview_debounce_timer = nil
+	end
+end
+
 local function stop_preview(state: any)
+	cancel_preview_debounce(state)
 	if state.preview_child then
 		kill_child(state, state.preview_child)
 		state.preview_child = nil
@@ -781,8 +865,23 @@ end
 
 local function load_preview(state: any, cx: BlockCx, rel_path: string, force: boolean?)
 	if rel_path == "" then return end
-	if not force and state.preview and state.preview.path == rel_path and not state.preview_loading then
+	if not force and state.selected_path == rel_path and state.preview and state.preview.path == rel_path and not state.preview_loading then
+		stop_preview(state)
 		return
+	end
+
+	if not force then
+		local cached = cache_get_preview(state, rel_path)
+		if cached then
+			stop_preview(state)
+			state.preview_seq += 1
+			state.selected_path = rel_path
+			state.preview = cached
+			state.preview_loading = false
+			state.preview_error = nil
+			state.preview_tab = "primary"
+			return
+		end
 	end
 
 	stop_preview(state)
@@ -798,9 +897,15 @@ local function load_preview(state: any, cx: BlockCx, rel_path: string, force: bo
 	local seq = state.preview_seq
 	local root = state.root
 
+	local argv: { string } = { "node", DIR .. "/helpers/fileops.js", "preview", root, rel_path }
+	local f = state.snapshot and find_file(state.snapshot, rel_path)
+	if f and not f.git then
+		argv[#argv + 1] = "--no-git"
+	end
+
 	state.preview_child = spawn_node_json(
 		state,
-		{ "node", DIR .. "/helpers/fileops.js", "preview", root, rel_path },
+		argv,
 		FILEOP_TIMEOUT_MS,
 		function(ok, parsed, err_msg)
 			if state.preview_seq ~= seq then return end
@@ -810,6 +915,9 @@ local function load_preview(state: any, cx: BlockCx, rel_path: string, force: bo
 			if ok then
 				local p = parse_preview(parsed, rel_path, root)
 				if p then
+					if same_root(state.root, root) then
+						cache_put_preview(state, rel_path, p)
+					end
 					state.preview = p
 					state.preview_error = nil
 				else
@@ -833,22 +941,63 @@ local function select_file(state: any, cx: BlockCx, rel_path: string, open_drawe
 	load_preview(state, cx, rel_path, false)
 end
 
-local function ensure_selection_for_view(state: any, cx: BlockCx, cols_override: number?)
+local function ensure_selection_for_view(state: any, cx: BlockCx, cols_override: number?, debounce_auto: boolean?)
 	if not state.snapshot then return end
 	local proj = compute_projection(state)
 	local wide = (cols_override or cx.cols or 80) >= WIDE_COLS
+	local preview_visible = wide or state.narrow_preview_open
+	local selected_missing = state.selected_path ~= nil and not is_path_visible(proj, state.selected_path)
 
-	if state.selected_path and not is_path_visible(proj, state.selected_path) then
-		if #proj.visible_files > 0 then
-			load_preview(state, cx, proj.visible_files[1].path, false)
-		else
+	if not preview_visible then
+		stop_preview(state)
+		if selected_missing then
 			clear_selection(state)
 		end
 		return
 	end
 
-	if wide and not state.selected_path and #proj.visible_files > 0 then
-		load_preview(state, cx, proj.visible_files[1].path, false)
+	local next_path: string? = nil
+	if selected_missing then
+		if #proj.visible_files > 0 then
+			next_path = proj.visible_files[1].path
+		else
+			clear_selection(state)
+			return
+		end
+	elseif wide and not state.selected_path and #proj.visible_files > 0 then
+		next_path = proj.visible_files[1].path
+	elseif wide and state.selected_path and (not state.preview or state.preview.path ~= state.selected_path) and not state.preview_loading and not state.preview_error then
+		next_path = state.selected_path
+	end
+
+	if not next_path then return end
+
+	if cache_get_preview(state, next_path) then
+		load_preview(state, cx, next_path, false)
+		return
+	end
+
+	if debounce_auto then
+		stop_preview(state)
+		state.preview_seq += 1
+		local seq = state.preview_seq
+		state.selected_path = next_path
+		state.preview = nil
+		state.preview_error = nil
+		state.preview_tab = "primary"
+		state.preview_loading = true
+		state.preview_debounce_timer = track_timer(state, PREVIEW_DEBOUNCE_MS, function()
+			state.preview_debounce_timer = nil
+			if state.preview_seq ~= seq then return end
+			if not pane_alive(cx.pane) then return end
+			if state.selected_path ~= next_path then return end
+			load_preview(state, cx, next_path, false)
+			if not state.preview_loading and state.preview ~= nil then
+				cx:render()
+			end
+		end)
+	else
+		load_preview(state, cx, next_path, false)
 	end
 end
 
@@ -908,10 +1057,16 @@ local function trigger_scan(state: any, cx: BlockCx, refresh_preview: boolean?)
 		if state.selected_path and not find_file(snap, state.selected_path) then
 			clear_selection(state)
 		elseif state.selected_path and refresh_preview then
-			load_preview(state, cx, state.selected_path, true)
+			local wide = (cx.cols or 80) >= WIDE_COLS
+			if wide or state.narrow_preview_open then
+				load_preview(state, cx, state.selected_path, true)
+			else
+				state.preview = nil
+				state.preview_error = nil
+			end
 		end
 
-		ensure_selection_for_view(state, cx)
+		ensure_selection_for_view(state, cx, nil, false)
 		cx:render()
 	end)
 end
@@ -1021,6 +1176,7 @@ local function execute_rename(state: any, cx: BlockCx, rel_path: string, new_nam
 			local old_path = type(parsed.oldPath) == "string" and parsed.oldPath or rel_path
 			local new_path = type(parsed.newPath) == "string" and parsed.newPath or rel_path
 			if same_root(state.root, root) then
+				clear_preview_cache(state)
 				state.drill_path = remap_path_prefix(state.drill_path, old_path, new_path) or ""
 				state.selected_path = remap_path_prefix(state.selected_path, old_path, new_path)
 				if state.preview and state.preview.path == old_path then
@@ -1092,6 +1248,7 @@ local function execute_delete(state: any, cx: BlockCx)
 				state.modal = nil
 			end
 			if same_root(state.root, root) then
+				clear_preview_cache(state)
 				local deleted_prefix = target_path .. "/"
 				if state.selected_path == target_path or (state.selected_path and state.selected_path:sub(1, #deleted_prefix) == deleted_prefix) then
 					clear_selection(state)
@@ -1289,11 +1446,6 @@ local function build_sub_block(snapshot: Snapshot, parent_node: DirNode, sub_col
 		key = "shead",
 		class = "bq-sub-head",
 		role = "bq.sub-head",
-		title = snode.path,
-		actions = {
-			click = "drill=" .. snode.path,
-			menu = folder_context_menu(snode),
-		},
 	}, {
 		ui.node("row", { key = "row", gap = "xs", align = "center", grow = 1, min = { w = 0 } }, {
 			ui.node("icon", { key = "ico", name = "folder", tone = snode.dirtyCount > 0 and "warning" or nil }),
@@ -1312,7 +1464,8 @@ local function build_sub_block(snapshot: Snapshot, parent_node: DirNode, sub_col
 	end
 	local share_bar = ui.el("div", { key = "sbar", class = "bq-sub-bar", role = "bq.sub-bar" }, bar_children)
 
-	local body_kids: { Node } = { sub_head, share_bar }
+	local main_kids: { Node } = { sub_head, share_bar }
+	local chips_node: Node? = nil
 
 	if #snode.childPaths > 0 then
 		local chips: { Node } = {}
@@ -1337,7 +1490,6 @@ local function build_sub_block(snapshot: Snapshot, parent_node: DirNode, sub_col
 					title = gc_node.path .. " (" .. pluralize(gc_node.totalFiles, "file") .. ")",
 					actions = {
 						click = "drill=" .. gc_node.path,
-						menu = folder_context_menu(gc_node),
 					},
 				}, chip_kids)
 			end
@@ -1354,7 +1506,7 @@ local function build_sub_block(snapshot: Snapshot, parent_node: DirNode, sub_col
 				ui.text({ ui.span("+" .. tostring(rem), "muted mono") }),
 			})
 		end
-		body_kids[#body_kids + 1] = ui.el("div", { key = "chips", class = "bq-chips", role = "bq.chips" }, chips)
+		chips_node = ui.el("div", { key = "chips", class = "bq-chips", role = "bq.chips" }, chips)
 	else
 		local preview_txt = "Empty folder"
 		if #snode.files > 0 then
@@ -1368,9 +1520,25 @@ local function build_sub_block(snapshot: Snapshot, parent_node: DirNode, sub_col
 				preview_txt = preview_txt .. "  +" .. tostring(#snode.files - shown)
 			end
 		end
-		body_kids[#body_kids + 1] = ui.el("div", { key = "prev", class = "bq-sub-preview", role = "bq.sub-preview" }, {
+		main_kids[#main_kids + 1] = ui.el("div", { key = "prev", class = "bq-sub-preview", role = "bq.sub-preview" }, {
 			ui.text({ ui.span(preview_txt, "muted") }),
 		})
+	end
+
+	local sub_main = ui.el("div", {
+		key = "smain",
+		class = "bq-sub-main",
+		role = "bq.sub-main",
+		title = snode.path,
+		actions = {
+			click = "drill=" .. snode.path,
+			menu = folder_context_menu(snode),
+		},
+	}, main_kids)
+
+	local body_kids: { Node } = { sub_main }
+	if chips_node then
+		body_kids[#body_kids + 1] = chips_node
 	end
 
 	return ui.el("div", {
@@ -1964,9 +2132,11 @@ local function build_preview_content(state: any, rel_path: string?): { Node }
 	}
 
 	if state.preview_loading then
-		kids[#kids + 1] = ui.node("spinner", {
-			key = "pspin",
-			label = { ui.span("Loading preview…", "muted") },
+		kids[#kids + 1] = ui.node("empty", {
+			key = "pload",
+			icon = "doc",
+			title = "Loading preview…",
+			text = rel_path,
 		})
 	elseif state.preview_error then
 		kids[#kids + 1] = ui.node("empty", {
@@ -1976,9 +2146,11 @@ local function build_preview_content(state: any, rel_path: string?): { Node }
 			text = state.preview_error,
 		})
 	elseif not preview then
-		kids[#kids + 1] = ui.node("spinner", {
-			key = "pwait",
-			label = { ui.span("Loading preview…", "muted") },
+		kids[#kids + 1] = ui.node("empty", {
+			key = "pload",
+			icon = "doc",
+			title = "Loading preview…",
+			text = rel_path,
 		})
 	elseif active_tab == "diff" and preview.diff and preview.diff ~= "" then
 		kids[#kids + 1] = ui.node("col", { key = "pbody", role = "bq.preview-body", grow = 1 }, {
@@ -2298,6 +2470,9 @@ local block_def: BlockDef<any> = {
 			search_cursor = 0,
 			search_focused = false,
 			expanded_cards = {},
+			expanded_ver = 0,
+			_proj_cache = nil,
+			last_wide = (cx.cols or 80) >= WIDE_COLS,
 			selected_path = nil,
 			narrow_preview_open = false,
 			preview = nil,
@@ -2306,6 +2481,9 @@ local block_def: BlockDef<any> = {
 			preview_error = nil,
 			preview_seq = 0,
 			preview_child = nil,
+			preview_debounce_timer = nil,
+			preview_cache = {},
+			preview_cache_order = {},
 			snapshot = nil,
 			scanning = false,
 			scan_error = nil,
@@ -2379,7 +2557,12 @@ local block_def: BlockDef<any> = {
 	end,
 
 	resize = function(state, cols, _rows, cx)
-		ensure_selection_for_view(state, cx, cols)
+		local wide = cols >= WIDE_COLS
+		local prev_wide = state.last_wide
+		state.last_wide = wide
+		if wide ~= prev_wide then
+			ensure_selection_for_view(state, cx, cols, true)
+		end
 	end,
 
 	key = function(state, k, cx)
@@ -2423,7 +2606,7 @@ local block_def: BlockDef<any> = {
 		elseif k.name == "backspace" and no_mod then
 			if state.drill_path ~= "" and not is_filtered_mode(state) then
 				set_drill_path(state, parent_dir(state.drill_path))
-				ensure_selection_for_view(state, cx)
+				ensure_selection_for_view(state, cx, nil, true)
 				return true
 			end
 			return false
@@ -2431,6 +2614,7 @@ local block_def: BlockDef<any> = {
 			trigger_pick_folder(state, cx)
 			return true
 		elseif k.name == "r" and no_mod then
+			clear_preview_cache(state)
 			trigger_scan(state, cx, true)
 			return true
 		elseif (k.name == "j" and no_mod) or k.name == "down" then
@@ -2472,11 +2656,11 @@ local block_def: BlockDef<any> = {
 			elseif state.query ~= "" then
 				state.query = ""
 				state.search_cursor = 0
-				ensure_selection_for_view(state, cx)
+				ensure_selection_for_view(state, cx, nil, true)
 				return true
 			elseif state.git_only then
 				state.git_only = false
-				ensure_selection_for_view(state, cx)
+				ensure_selection_for_view(state, cx, nil, true)
 				return true
 			end
 			return false
@@ -2502,7 +2686,7 @@ local block_def: BlockDef<any> = {
 		if ev.ev == "edit" and ev.id and ev.id:sub(-7) == ".search" then
 			if ev.len == utf16_len(state.query) then
 				state.query, state.search_cursor = apply_search_edit(state.query, ev)
-				ensure_selection_for_view(state, cx)
+				ensure_selection_for_view(state, cx, nil, true)
 			end
 			return
 		end
@@ -2529,7 +2713,7 @@ local block_def: BlockDef<any> = {
 		if act == "clear" then
 			state.query = ""
 			state.search_cursor = 0
-			ensure_selection_for_view(state, cx)
+			ensure_selection_for_view(state, cx, nil, true)
 			return
 		end
 
@@ -2542,19 +2726,19 @@ local block_def: BlockDef<any> = {
 				state.search_cursor = 0
 				state.git_only = false
 			end
-			ensure_selection_for_view(state, cx)
+			ensure_selection_for_view(state, cx, nil, true)
 			return
 		elseif act == "drill-clear" then
 			set_drill_path(state, val)
 			state.query = ""
 			state.search_cursor = 0
 			state.git_only = false
-			ensure_selection_for_view(state, cx)
+			ensure_selection_for_view(state, cx, nil, true)
 			return
 		elseif act == "drill-up" then
 			if state.drill_path ~= "" then
 				set_drill_path(state, parent_dir(state.drill_path))
-				ensure_selection_for_view(state, cx)
+				ensure_selection_for_view(state, cx, nil, true)
 			end
 			return
 		elseif act == "select" and val ~= "" then
@@ -2572,17 +2756,20 @@ local block_def: BlockDef<any> = {
 			return
 		elseif act == "expand-card" and val ~= "" then
 			state.expanded_cards[val] = (not state.expanded_cards[val]) or nil
-			ensure_selection_for_view(state, cx)
+			state.expanded_ver = (state.expanded_ver or 0) + 1
+			ensure_selection_for_view(state, cx, nil, true)
 			return
 		elseif act == "toggle-git" then
 			state.git_only = not state.git_only
-			ensure_selection_for_view(state, cx)
+			ensure_selection_for_view(state, cx, nil, true)
 			return
 		elseif act == "toggle-hidden" then
 			state.show_hidden = not state.show_hidden
+			clear_preview_cache(state)
 			trigger_scan(state, cx, false)
 			return
 		elseif act == "refresh" then
+			clear_preview_cache(state)
 			trigger_scan(state, cx, true)
 			return
 		elseif act == "jump-folder" then
@@ -2598,12 +2785,14 @@ local block_def: BlockDef<any> = {
 			local norm = normalize_root(val)
 			if norm ~= "" then
 				clear_selection(state)
+				clear_preview_cache(state)
 				state.root = norm
 				state.drill_path = ""
 				state.query = ""
 				state.search_cursor = 0
 				state.git_only = false
 				state.expanded_cards = {}
+				state.expanded_ver = (state.expanded_ver or 0) + 1
 				state.snapshot = nil
 				trigger_scan(state, cx, false)
 			end
