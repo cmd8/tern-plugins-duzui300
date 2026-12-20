@@ -2,6 +2,8 @@
 
 Bosquejo is a spatial directory explorer block for Tern. It projects local folders into a responsive grid of nested cards so you can inspect directory structure, Git status, and file previews without leaving Tern.
 
+![Bosquejo spatial directory explorer](docs/bosquejo.png)
+
 ## What it does
 
 - **Spatial drill-down cards.** Each directory renders as a card with a file-type composition bar, nested child modules, clickable grandchild chips, and direct file rows. Single-child directory chains collapse into compact paths.
@@ -13,7 +15,14 @@ Bosquejo is a spatial directory explorer block for Tern. It projects local folde
 
 ## Install
 
-Link the plugin into Tern and reload plugins:
+From GitHub:
+
+```sh
+tern plugin install github.com/duzui300/tern-plugins/plugins/Bosquejo
+tern plugin reload
+```
+
+From a local checkout:
 
 ```sh
 tern plugin link plugins/Bosquejo
@@ -42,7 +51,7 @@ tern plugin list
 | `r` | Rescan the current root directory |
 | `Escape` | Close an open modal or narrow preview drawer, or clear the search or Git filter |
 
-To rename or delete a folder, right-click a folder card header, child module header, or grandchild chip and choose **Rename…** or **Delete…** from its context menu.
+To rename or delete a folder, right-click a folder card header or child module and choose **Rename…** or **Delete…** from its context menu.
 
 ## Rename and two-step delete safety
 
