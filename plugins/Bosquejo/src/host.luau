@@ -15,8 +15,49 @@ local SCAN_TIMEOUT_MS = 30000
 local FILEOP_TIMEOUT_MS = 15000
 local PREVIEW_CACHE_CAP = 32
 local PREVIEW_DEBOUNCE_MS = 120
-local NARROW_DRAWER_DELAY_MS = 260
+local NARROW_DRAWER_DELAY_MS = 160
 local FOCUS_COOLDOWN_MS = 1500
+local MAX_PREVIEW_BYTES = 96 * 1024
+local BINARY_PROBE_BYTES = 8 * 1024
+local MAX_UNTRACKED_DIFF_BYTES = 64 * 1024
+local MAX_DIFF_MARKS = 500
+local GIT_DIFF_TIMEOUT_MS = 3000
+local MAX_GIT_DIFF_BUFFER = 2 * 1024 * 1024
+
+local MEDIA_EXTS: { [string]: boolean } = {
+	png = true,
+	jpg = true,
+	jpeg = true,
+	gif = true,
+	webp = true,
+	svg = true,
+	bmp = true,
+	ico = true,
+	avif = true,
+	pdf = true,
+	mp4 = true,
+	webm = true,
+	mp3 = true,
+	wav = true,
+	glb = true,
+	gltf = true,
+	usdz = true,
+	obj = true,
+	stl = true,
+}
+
+local TRACKED_DIFF_STATUSES: { [string]: boolean } = {
+	M = true,
+	A = true,
+	D = true,
+	R = true,
+}
+
+local MARK_TONE_PRIORITY: { [string]: number } = {
+	error = 1,
+	success = 2,
+	warning = 3,
+}
 
 local EXT_LANG: { [string]: string } = {
 	ts = "ts",
@@ -136,6 +177,11 @@ type Snapshot = {
 	nodes: { [string]: DirNode },
 }
 
+type DiffMark = {
+	line: number,
+	tone: string,
+}
+
 type PreviewData = {
 	path: string,
 	absPath: string,
@@ -147,7 +193,7 @@ type PreviewData = {
 	lines: number,
 	text: string?,
 	diff: string?,
-	diffMarks: { { line: number, tone: string } }?,
+	diffMarks: { DiffMark }?,
 	git: string?,
 }
 
@@ -458,6 +504,222 @@ local function spawn_node_json(
 	return child_ref
 end
 
+local function spawn_git_stdout(
+	state: any,
+	argv: { string },
+	timeout_ms: number,
+	on_done: (ok: boolean, stdout: string) -> ()
+): any
+	local out_chunks: { string } = {}
+	local out_bytes = 0
+	local finished = false
+	local child_ref: any = nil
+	local timer_id: number? = nil
+
+	local function complete(ok: boolean, stdout: string)
+		if finished then return end
+		finished = true
+		cancel_timer(state, timer_id)
+		if child_ref and child_ref.pid and state.children then
+			state.children[child_ref.pid] = nil
+		end
+		on_done(ok, stdout)
+	end
+
+	local ok, child_or_err = pcall(function()
+		return tern.process.spawn(argv, {
+			split = "chunks",
+			stdout = function(chunk)
+				if not finished and chunk ~= "" and out_bytes < MAX_GIT_DIFF_BUFFER then
+					out_chunks[#out_chunks + 1] = chunk
+					out_bytes += #chunk
+				end
+			end,
+			exit = function(res)
+				if finished then return end
+				if res.status == 0 then
+					complete(true, table.concat(out_chunks))
+				else
+					complete(false, "")
+				end
+			end,
+		})
+	end)
+
+	if not ok or not child_or_err then
+		complete(false, "")
+		return nil
+	end
+
+	child_ref = child_or_err
+	if child_ref.pid then
+		state.children[child_ref.pid] = child_ref
+	end
+
+	timer_id = track_timer(state, timeout_ms, function()
+		if not finished then
+			kill_child(state, child_ref)
+			complete(false, "")
+		end
+	end)
+
+	return child_ref
+end
+
+local function count_lines(text: string): number
+	local len = #text
+	if len == 0 then return 0 end
+	local count = 0
+	local pos = 1
+	while true do
+		local nl = string.find(text, "\n", pos, true)
+		if not nl then break end
+		count += 1
+		pos = nl + 1
+	end
+	if string.byte(text, len) == 10 then
+		return count
+	end
+	return count + 1
+end
+
+local function truncate_utf8_bytes(str: string, max_bytes: number): string
+	if #str <= max_bytes then return str end
+	if max_bytes <= 0 then return "" end
+	local i = max_bytes
+	while i > 0 do
+		local b = string.byte(str, i)
+		if b < 0x80 or b >= 0xC0 then
+			local need = if b < 0x80 then 1
+				elseif b < 0xE0 then 2
+				elseif b < 0xF0 then 3
+				else 4
+			if i + need - 1 <= max_bytes then
+				return string.sub(str, 1, i + need - 1)
+			end
+			return string.sub(str, 1, i - 1)
+		end
+		i -= 1
+	end
+	return ""
+end
+
+local function synthesize_untracked_diff(rel_path: string, text: string): string
+	if #text == 0 then
+		return "--- /dev/null\n+++ b/" .. rel_path .. "\n"
+	end
+	local normalized = (text:gsub("\r\n", "\n"))
+	local ends_with_nl = normalized:sub(-1) == "\n"
+	local content = if ends_with_nl then normalized:sub(1, -2) else normalized
+	local raw_lines = string.split(content, "\n")
+	local out = table.create(#raw_lines)
+	for i, line in ipairs(raw_lines) do
+		out[i] = "+" .. line
+	end
+	local body = table.concat(out, "\n")
+	local suffix = if ends_with_nl then "\n" else "\n\\ No newline at end of file\n"
+	return "--- /dev/null\n+++ b/" .. rel_path .. "\n@@ -0,0 +1," .. tostring(#raw_lines) .. " @@\n" .. body .. suffix
+end
+
+local function match_hunk_new_start(line: string): number?
+	if line:sub(1, 4) ~= "@@ -" then return nil end
+	local _, p = line:find("^@@ %-%d+", 1)
+	if not p then return nil end
+	local _, p2 = line:find("^,%d+", p + 1)
+	if p2 then p = p2 end
+	local _, p3, start_str = line:find("^ %+(%d+)", p + 1)
+	if not p3 or not start_str then return nil end
+	local _, p4 = line:find("^,%d+", p3 + 1)
+	if p4 then p3 = p4 end
+	if line:sub(p3 + 1, p3 + 3) ~= " @@" then return nil end
+	return tonumber(start_str)
+end
+
+local function parse_diff_marks(diff_text: string, total_lines: number): { DiffMark }
+	if diff_text == "" or total_lines <= 0 then
+		return {}
+	end
+
+	local marks_by_line: { [number]: string } = {}
+	local in_hunk = false
+	local new_line = 1
+	local del_count = 0
+	local add_lines: { number } = {}
+
+	local function set_mark(line: number, tone: string)
+		if line < 1 or line > total_lines then return end
+		local prev = marks_by_line[line]
+		if not prev or (MARK_TONE_PRIORITY[tone] or 0) > (MARK_TONE_PRIORITY[prev] or 0) then
+			marks_by_line[line] = tone
+		end
+	end
+
+	local function flush()
+		local add_n = #add_lines
+		if add_n > 0 and del_count == 0 then
+			for i = 1, add_n do
+				set_mark(add_lines[i], "success")
+			end
+		elseif add_n > 0 and del_count > 0 then
+			local mod_count = math.min(add_n, del_count)
+			for i = 1, mod_count do
+				set_mark(add_lines[i], "warning")
+			end
+			for i = mod_count + 1, add_n do
+				set_mark(add_lines[i], "success")
+			end
+		elseif del_count > 0 and total_lines > 0 then
+			set_mark(math.max(1, math.min(total_lines, new_line)), "error")
+		end
+		del_count = 0
+		if add_n > 0 then
+			add_lines = {}
+		end
+	end
+
+	local raw_lines = string.split((diff_text:gsub("\r\n", "\n")), "\n")
+	for i = 1, #raw_lines do
+		local line = raw_lines[i]
+		local hunk_start = match_hunk_new_start(line)
+		if hunk_start then
+			flush()
+			in_hunk = true
+			new_line = hunk_start
+		elseif in_hunk then
+			local prefix = line:sub(1, 1)
+			if prefix ~= "\\" then
+				if prefix == "-" then
+					del_count += 1
+				elseif prefix == "+" then
+					add_lines[#add_lines + 1] = new_line
+					new_line += 1
+				elseif prefix == " " or line == "" then
+					flush()
+					new_line += 1
+				else
+					flush()
+					in_hunk = false
+				end
+			end
+		end
+	end
+	flush()
+
+	local sorted_lines: { number } = {}
+	for line in pairs(marks_by_line) do
+		sorted_lines[#sorted_lines + 1] = line
+	end
+	table.sort(sorted_lines)
+
+	local limit = math.min(#sorted_lines, MAX_DIFF_MARKS)
+	local marks = table.create(limit) :: { DiffMark }
+	for i = 1, limit do
+		local line = sorted_lines[i]
+		marks[i] = { line = line, tone = marks_by_line[line] }
+	end
+	return marks
+end
+
 local function parse_snapshot(raw: any): Snapshot?
 	if type(raw) ~= "table" or raw.ok ~= true or type(raw.nodes) ~= "table" or type(raw.nodes[""]) ~= "table" then
 		return nil
@@ -488,9 +750,9 @@ local VALID_MARK_TONES: { [string]: boolean } = {
 local function parse_preview(raw: any, fallback_path: string, root: string): PreviewData?
 	if type(raw) ~= "table" or raw.ok ~= true then return nil end
 	local rel = type(raw.path) == "string" and raw.path or fallback_path
-	local diff_marks: { { line: number, tone: string } }? = nil
+	local diff_marks: { DiffMark }? = nil
 	if type(raw.diffMarks) == "table" then
-		local parsed_marks: { { line: number, tone: string } } = {}
+		local parsed_marks: { DiffMark } = {}
 		for _, entry in ipairs(raw.diffMarks) do
 			if type(entry) == "table" then
 				local line = entry.line
@@ -954,10 +1216,164 @@ local function clear_selection(state: any)
 	state.narrow_preview_open = false
 end
 
+local function fetch_git_diff_async(
+	state: any,
+	cx: BlockCx,
+	root: string,
+	abs_path: string,
+	seq: number,
+	on_diff: (diff_text: string) -> ()
+)
+	local root_os = os_path(root)
+	local target_os = os_path(abs_path)
+	local attempts: { { string } } = {
+		{ "git", "-C", root_os, "diff", "HEAD", "--", target_os },
+		{ "git", "-C", root_os, "diff", "--cached", "--", target_os },
+		{ "git", "-C", root_os, "diff", "--", target_os },
+	}
+
+	local function run_attempt(idx: number)
+		if state.preview_seq ~= seq or not pane_alive(cx.pane) then
+			return
+		end
+		if idx > #attempts then
+			state.preview_child = nil
+			on_diff("")
+			return
+		end
+		local child = spawn_git_stdout(state, attempts[idx], GIT_DIFF_TIMEOUT_MS, function(ok, stdout)
+			if state.preview_seq ~= seq then
+				return
+			end
+			state.preview_child = nil
+			if not pane_alive(cx.pane) then
+				return
+			end
+			if ok and stdout ~= "" then
+				on_diff(stdout)
+				return
+			end
+			run_attempt(idx + 1)
+		end)
+		if child ~= nil and state.preview_seq == seq then
+			state.preview_child = child
+		end
+	end
+
+	run_attempt(1)
+end
+
+local function try_native_preview(
+	state: any,
+	cx: BlockCx,
+	rel_path: string,
+	root: string,
+	file: FileEntry?,
+	seq: number
+): boolean
+	if file == nil then return false end
+
+	local ext = (file.ext or ""):lower()
+	local is_media = MEDIA_EXTS[ext] == true
+	local should_read_text = (not is_media) or (ext == "svg")
+	local abs_posix = resolve_abs_path(root, rel_path)
+	local abs_os = os_path(abs_posix)
+
+	if not should_read_text then
+		local p: PreviewData = {
+			path = rel_path,
+			absPath = abs_posix,
+			kind = "media",
+			isMedia = true,
+			isBinary = false,
+			truncated = false,
+			size = file.size,
+			lines = 0,
+			text = nil,
+			diff = nil,
+			diffMarks = nil,
+			git = file.git,
+		}
+		state.preview = p
+		state.preview_loading = false
+		state.preview_error = nil
+		cache_put_preview(state, rel_path, p)
+		return true
+	end
+
+	if file.size > MAX_PREVIEW_BYTES then
+		return false
+	end
+
+	local ok_read, raw = pcall(tern.fs.read, abs_os, MAX_PREVIEW_BYTES)
+	if not ok_read or type(raw) ~= "string" then
+		return false
+	end
+
+	local probe = raw:sub(1, math.min(#raw, BINARY_PROBE_BYTES))
+	local is_binary = probe:find("\0", 1, true) ~= nil
+	local text: string? = if is_binary then nil else raw
+	local lines = if is_binary then 0 else count_lines(raw)
+	local diff: string? = nil
+	local diff_marks: { DiffMark }? = nil
+	local needs_async_git = false
+
+	if not is_binary and file.git ~= nil then
+		if file.git == "U" and #raw <= MAX_UNTRACKED_DIFF_BYTES then
+			local syn = synthesize_untracked_diff(rel_path, raw)
+			diff_marks = parse_diff_marks(syn, lines)
+			diff = truncate_utf8_bytes(syn, MAX_PREVIEW_BYTES)
+		elseif TRACKED_DIFF_STATUSES[file.git] then
+			needs_async_git = true
+		end
+	end
+
+	local p: PreviewData = {
+		path = rel_path,
+		absPath = abs_posix,
+		kind = file.kind,
+		isMedia = is_media,
+		isBinary = is_binary,
+		truncated = false,
+		size = #raw,
+		lines = lines,
+		text = text,
+		diff = diff,
+		diffMarks = diff_marks,
+		git = file.git,
+	}
+
+	state.preview = p
+	state.preview_loading = false
+	state.preview_error = nil
+
+	if not needs_async_git then
+		cache_put_preview(state, rel_path, p)
+		return true
+	end
+
+	fetch_git_diff_async(state, cx, root, abs_posix, seq, function(raw_diff: string)
+		if state.preview_seq ~= seq or not pane_alive(cx.pane) then
+			return
+		end
+		if raw_diff ~= "" then
+			p.diffMarks = parse_diff_marks(raw_diff, lines)
+			p.diff = truncate_utf8_bytes(raw_diff, MAX_PREVIEW_BYTES)
+		end
+		if same_root(state.root, root) then
+			cache_put_preview(state, rel_path, p)
+		end
+		state.preview = p
+		cx:render()
+	end)
+	return true
+end
+
 local function load_preview(state: any, cx: BlockCx, rel_path: string, force: boolean?)
 	if rel_path == "" then return end
 	if not force and state.selected_path == rel_path and state.preview and state.preview.path == rel_path and not state.preview_loading then
-		stop_preview(state)
+		cancel_pending_drawer(state)
+		cancel_preview_debounce(state)
 		return
 	end
 
@@ -988,8 +1404,12 @@ local function load_preview(state: any, cx: BlockCx, rel_path: string, force: bo
 	local seq = state.preview_seq
 	local root = state.root
 
-	local argv: { string } = { "node", DIR .. "/helpers/fileops.js", "preview", root, rel_path }
 	local f = state.snapshot and find_file(state.snapshot, rel_path)
+	if try_native_preview(state, cx, rel_path, root, f, seq) then
+		return
+	end
+
+	local argv: { string } = { "node", DIR .. "/helpers/fileops.js", "preview", root, rel_path }
 	if f and not f.git then
 		argv[#argv + 1] = "--no-git"
 	end
