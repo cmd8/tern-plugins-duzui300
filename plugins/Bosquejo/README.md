@@ -12,6 +12,7 @@ Bosquejo is a spatial directory explorer block for Tern. It projects local folde
 - **Native instant preview.** Selecting a file loads its preview in the right pane (or in a slide-over drawer on narrow panes) using Tern's native code, Markdown, media, and Git diff renderers.
 - **Fuzzy folder jump.** Press `g` or click **Jump** to open Tern's fuzzy folder picker (`cx:pick`) and jump to any directory in the scanned tree.
 - **Safe rename and delete.** Rename validates target names inside the root directory, and delete requires a two-step confirmation overlay.
+- **Silent auto-refresh.** Bosquejo quietly rescans when a pane gains focus, a shell command finishes, or an agent turn finishes, updating only when files or Git status change. Press `r` at any time for a manual rescan.
 
 ## Install
 

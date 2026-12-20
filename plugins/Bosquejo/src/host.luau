@@ -14,6 +14,7 @@ local SCAN_TIMEOUT_MS = 30000
 local FILEOP_TIMEOUT_MS = 15000
 local PREVIEW_CACHE_CAP = 32
 local PREVIEW_DEBOUNCE_MS = 120
+local FOCUS_COOLDOWN_MS = 1500
 
 local EXT_LANG: { [string]: string } = {
 	ts = "ts",
@@ -1001,23 +1002,106 @@ local function ensure_selection_for_view(state: any, cx: BlockCx, cols_override:
 	end
 end
 
+local function snapshot_signature(snap: Snapshot): string
+	local parts: { string } = {
+		snap.root,
+		tostring(snap.isGitRepo),
+		tostring(snap.totalDirty),
+	}
+	for _, dir in ipairs(snap.dirs) do
+		local node = snap.nodes[dir.path]
+		if node then
+			parts[#parts + 1] = dir.path .. "|" .. tostring(node.dirtyCount)
+			for _, f in ipairs(node.files) do
+				parts[#parts + 1] = f.path .. "|" .. tostring(f.size) .. "|" .. tostring(f.mtimeMs) .. "|" .. tostring(f.git or "")
+			end
+		end
+	end
+	local raw = table.concat(parts, "\n")
+	if type(tern.sha256) == "function" then
+		return tern.sha256(raw)
+	end
+	return raw
+end
+
+local function file_meta_changed(old_f: FileEntry?, new_f: FileEntry?): boolean
+	if new_f == nil or old_f == nil then
+		return true
+	end
+	return old_f.size ~= new_f.size or old_f.mtimeMs ~= new_f.mtimeMs or old_f.git ~= new_f.git
+end
+
+local function invalidate_changed_previews(state: any, old_snap: Snapshot?, new_snap: Snapshot): boolean
+	local stale: { [string]: boolean } = {}
+	local old_lookup: { [string]: FileEntry? } = {}
+	if state.preview_cache then
+		for rel_path in pairs(state.preview_cache) do
+			local old_f = old_snap and find_file(old_snap, rel_path) or nil
+			old_lookup[rel_path] = old_f
+			local new_f = find_file(new_snap, rel_path)
+			if file_meta_changed(old_f, new_f) then
+				stale[rel_path] = true
+			end
+		end
+	end
+	for rel_path in pairs(stale) do
+		state.preview_cache[rel_path] = nil
+	end
+	if state.preview_cache_order and next(stale) ~= nil then
+		for i = #state.preview_cache_order, 1, -1 do
+			if stale[state.preview_cache_order[i]] then
+				table.remove(state.preview_cache_order, i)
+			end
+		end
+	end
+
+	local sel = state.selected_path
+	if type(sel) == "string" and sel ~= "" then
+		local new_f = find_file(new_snap, sel)
+		if new_f ~= nil then
+			local old_f = old_lookup[sel]
+			if old_f == nil and old_snap ~= nil and not stale[sel] then
+				old_f = find_file(old_snap, sel)
+			end
+			if file_meta_changed(old_f, new_f) then
+				return true
+			end
+		end
+	end
+	return false
+end
+
 local function stop_scan(state: any)
 	if state.scan_child then
 		kill_child(state, state.scan_child)
 		state.scan_child = nil
 	end
-	state.scanning = false
+	state.scan_mode = "idle"
+	state.pending_silent_scan = false
 end
 
-local function trigger_scan(state: any, cx: BlockCx, refresh_preview: boolean?)
-	stop_scan(state)
-	state.scanning = true
-	state.scan_error = nil
+local function trigger_scan(state: any, cx: BlockCx, refresh_preview: boolean?, silent: boolean?)
+	local is_silent = silent == true
+	if is_silent and state.scan_mode ~= "idle" then
+		state.pending_silent_scan = true
+		return
+	end
+
+	if not is_silent then
+		stop_scan(state)
+		state.scan_mode = "active"
+		state.scan_error = nil
+	else
+		state.scan_mode = "silent"
+	end
+
 	state.scan_seq += 1
 	local seq = state.scan_seq
 	local root = state.root
 
-	cx:status("working", { msg = "Scanning " .. basename_of(root) .. "…" })
+	if not is_silent then
+		cx:status("working", { msg = "Scanning " .. basename_of(root) .. "…" })
+	end
 
 	local argv: { string } = { "node", DIR .. "/helpers/scan.js", root }
 	if state.show_hidden then
@@ -1027,26 +1111,56 @@ local function trigger_scan(state: any, cx: BlockCx, refresh_preview: boolean?)
 	state.scan_child = spawn_node_json(state, argv, SCAN_TIMEOUT_MS, function(ok, parsed, err_msg)
 		if state.scan_seq ~= seq then return end
 		state.scan_child = nil
-		state.scanning = false
+		state.scan_mode = "idle"
+		state.last_scan_at = tern.now()
 		if not pane_alive(cx.pane) then return end
-		cx:status(nil)
+		if not is_silent then
+			cx:status(nil)
+		end
+
+		local function drain_pending()
+			if state.pending_silent_scan then
+				state.pending_silent_scan = false
+				trigger_scan(state, cx, false, true)
+			end
+		end
 
 		if not ok then
+			if is_silent then
+				drain_pending()
+				return
+			end
 			state.scan_error = err_msg or "Directory scan failed"
 			cx:toast("error", "Bosquejo scan failed", state.scan_error)
 			cx:render()
+			drain_pending()
 			return
 		end
 
 		local snap = parse_snapshot(parsed)
 		if not snap then
+			if is_silent then
+				drain_pending()
+				return
+			end
 			state.scan_error = "Malformed snapshot from scanner"
 			cx:toast("error", "Bosquejo scan failed", state.scan_error)
 			cx:render()
+			drain_pending()
 			return
 		end
 
+		local new_sig = snapshot_signature(snap)
+		if is_silent and state.snapshot ~= nil and new_sig == state.snapshot_sig then
+			drain_pending()
+			return
+		end
+
+		local old_snap = state.snapshot
+		local selected_changed = if is_silent then invalidate_changed_previews(state, old_snap, snap) else false
+
 		state.snapshot = snap
+		state.snapshot_sig = new_sig
 		if snap.root ~= "" then
 			state.root = snap.root
 		end
@@ -1056,7 +1170,7 @@ local function trigger_scan(state: any, cx: BlockCx, refresh_preview: boolean?)
 
 		if state.selected_path and not find_file(snap, state.selected_path) then
 			clear_selection(state)
-		elseif state.selected_path and refresh_preview then
+		elseif state.selected_path and (refresh_preview or (is_silent and selected_changed)) then
 			local wide = (cx.cols or 80) >= WIDE_COLS
 			if wide or state.narrow_preview_open then
 				load_preview(state, cx, state.selected_path, true)
@@ -1068,6 +1182,7 @@ local function trigger_scan(state: any, cx: BlockCx, refresh_preview: boolean?)
 
 		ensure_selection_for_view(state, cx, nil, false)
 		cx:render()
+		drain_pending()
 	end)
 end
 
@@ -1177,9 +1292,11 @@ local function execute_rename(state: any, cx: BlockCx, rel_path: string, new_nam
 			local new_path = type(parsed.newPath) == "string" and parsed.newPath or rel_path
 			if same_root(state.root, root) then
 				clear_preview_cache(state)
+				stop_preview(state)
+				state.preview_seq += 1
 				state.drill_path = remap_path_prefix(state.drill_path, old_path, new_path) or ""
 				state.selected_path = remap_path_prefix(state.selected_path, old_path, new_path)
-				if state.preview and state.preview.path == old_path then
+				if state.preview and (state.preview.path == old_path or state.preview.path:sub(1, #old_path + 1) == old_path .. "/") then
 					state.preview = nil
 				end
 				trigger_scan(state, cx, true)
@@ -1778,7 +1895,7 @@ local function build_topbar(state: any): Node
 			keys = { "r" },
 			size = "sm",
 			variant = "quiet",
-			busy = state.scanning,
+			busy = (state.scan_mode == "active"),
 			title = "Rescan directory (r)",
 			actions = { click = "refresh" },
 		}),
@@ -1931,7 +2048,7 @@ local function build_cards_pane(state: any, proj: Projection, in_split: boolean)
 	local kids: { Node } = {}
 
 	if not state.snapshot then
-		if state.scanning then
+		if state.scan_mode == "active" then
 			kids[#kids + 1] = ui.node("spinner", {
 				key = "scan-spin",
 				label = { ui.span("Scanning workspace…", "muted") },
@@ -2485,7 +2602,10 @@ local block_def: BlockDef<any> = {
 			preview_cache = {},
 			preview_cache_order = {},
 			snapshot = nil,
-			scanning = false,
+			snapshot_sig = "",
+			scan_mode = "idle",
+			last_scan_at = 0,
+			pending_silent_scan = false,
 			scan_error = nil,
 			scan_seq = 0,
 			scan_child = nil,
@@ -2710,6 +2830,17 @@ local block_def: BlockDef<any> = {
 
 		local act, val = parse_action_event(ev)
 
+		if act == "auto-refresh" then
+			if state.modal ~= nil or state.root == "" then
+				return
+			end
+			if val == "focus" and state.last_scan_at > 0 and (tern.now() - state.last_scan_at) < FOCUS_COOLDOWN_MS then
+				return
+			end
+			trigger_scan(state, cx, false, true)
+			return
+		end
+
 		if act == "clear" then
 			state.query = ""
 			state.search_cursor = 0
@@ -2766,7 +2897,7 @@ local block_def: BlockDef<any> = {
 		elseif act == "toggle-hidden" then
 			state.show_hidden = not state.show_hidden
 			clear_preview_cache(state)
-			trigger_scan(state, cx, false)
+			trigger_scan(state, cx, true)
 			return
 		elseif act == "refresh" then
 			clear_preview_cache(state)
@@ -2794,6 +2925,8 @@ local block_def: BlockDef<any> = {
 				state.expanded_cards = {}
 				state.expanded_ver = (state.expanded_ver or 0) + 1
 				state.snapshot = nil
+				state.snapshot_sig = ""
+				state.last_scan_at = 0
 				trigger_scan(state, cx, false)
 			end
 			return

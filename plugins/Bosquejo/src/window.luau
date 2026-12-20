@@ -5,6 +5,7 @@ local LINK_SCHEME = "tern-bosquejo://"
 local KV_APPEARANCE_KEY = "appearance"
 local DEFAULT_BG_STYLE = "theme"
 local DEFAULT_DRAWER_STYLE = "solid"
+local AUTO_REFRESH_DEBOUNCE_MS = 350
 
 type StyleOption = {
 	id: string,
@@ -16,6 +17,12 @@ type StyleOption = {
 type AppearancePrefs = {
 	bg_style: string,
 	drawer_style: string,
+}
+
+type PendingRefresh = {
+	all: boolean,
+	panes: { [number]: boolean },
+	reason: string,
 }
 
 local BG_STYLES: { StyleOption } = {
@@ -249,6 +256,53 @@ end
 local function send_block_action(cx: WindowCx, pane_id: number, act: string, value: any)
 	pcall(function()
 		cx.session:event(pane_id, { ev = "action", act = act, value = value })
+	end)
+end
+
+local refresh_timer: TimerHandle? = nil
+local pending_refresh: PendingRefresh? = nil
+
+local function cancel_refresh_timer()
+	if refresh_timer ~= nil then
+		local handle = refresh_timer
+		refresh_timer = nil
+		pcall(function()
+			handle:cancel()
+		end)
+	end
+end
+
+local function schedule_auto_refresh(target_pane: number?, reason: string)
+	local req: PendingRefresh
+	if pending_refresh == nil then
+		req = { all = false, panes = {}, reason = reason }
+		pending_refresh = req
+	else
+		req = pending_refresh
+		if reason ~= "focus" or req.reason == "focus" then
+			req.reason = reason
+		end
+	end
+
+	if target_pane == nil then
+		req.all = true
+	else
+		req.panes[target_pane] = true
+	end
+
+	cancel_refresh_timer()
+	refresh_timer = tern.timer(AUTO_REFRESH_DEBOUNCE_MS, function(cx: WindowCx?)
+		refresh_timer = nil
+		local current = pending_refresh
+		pending_refresh = nil
+		if current == nil or cx == nil then
+			return
+		end
+		for _, p in ipairs(cx.session:panes()) do
+			if p.block == KIND and (current.all or current.panes[p.pane]) then
+				send_block_action(cx, p.pane, "auto-refresh", current.reason)
+			end
+		end
 	end)
 end
 
@@ -533,4 +587,27 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 	end
 
 	return { handled = true }
+end)
+
+tern.on("agent_finished", function(_ev: any, _cx: WindowCx)
+	schedule_auto_refresh(nil, "agent")
+end)
+
+tern.on("command_finished", function(_ev: any, _cx: WindowCx)
+	schedule_auto_refresh(nil, "command")
+end)
+
+tern.on("focus", function(ev: FocusEvent, cx: WindowCx)
+	if ev == nil or type(ev.pane) ~= "number" then
+		return
+	end
+	local info = cx.session:pane(ev.pane)
+	if info and info.block == KIND then
+		schedule_auto_refresh(ev.pane, "focus")
+	end
+end)
+
+tern.on("unload", function(_cx: any)
+	cancel_refresh_timer()
+	pending_refresh = nil
 end)
