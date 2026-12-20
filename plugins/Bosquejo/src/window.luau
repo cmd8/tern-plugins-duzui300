@@ -2,6 +2,102 @@
 
 local KIND = "bosquejo.explorer"
 local LINK_SCHEME = "tern-bosquejo://"
+local KV_APPEARANCE_KEY = "appearance"
+local DEFAULT_BG_STYLE = "theme"
+local DEFAULT_DRAWER_STYLE = "solid"
+
+type StyleOption = {
+	id: string,
+	label: string,
+	detail: string,
+	css: string,
+}
+
+type AppearancePrefs = {
+	bg_style: string,
+	drawer_style: string,
+}
+
+local BG_STYLES: { StyleOption } = {
+	{
+		id = "transparent",
+		label = "Transparent",
+		detail = "Follow Tern window transparency with no extra fill",
+		css = table.concat({
+			".sf-main[data-surface='plugin.bosquejo.explorer'],",
+			".sf-dock[data-surface='plugin.bosquejo.explorer'] {",
+			"\tbackground: transparent;",
+			"}",
+		}, "\n"),
+	},
+	{
+		id = "theme",
+		label = "Theme (Default)",
+		detail = "Match Tern theme surface background (--bg-3)",
+		css = "",
+	},
+	{
+		id = "solid",
+		label = "Solid",
+		detail = "Fully opaque background even in translucent windows",
+		css = table.concat({
+			".sf-main[data-surface='plugin.bosquejo.explorer'],",
+			".sf-main[data-surface='plugin.bosquejo.explorer'] [data-role~='bq.preview-head'] {",
+			"\tbackground: rgb(from var(--bg-3) r g b / 1);",
+			"}",
+			".sf-dock[data-surface='plugin.bosquejo.explorer'] {",
+			"\tbackground: rgb(from var(--bg-2) r g b / 1);",
+			"}",
+		}, "\n"),
+	},
+}
+
+local DRAWER_STYLES: { StyleOption } = {
+	{
+		id = "solid",
+		label = "Solid (Default)",
+		detail = "Opaque preview drawer, 0 MB backdrop VRAM",
+		css = table.concat({
+			".sf-layer[data-surface='plugin.bosquejo.explorer'] .sf-overlay.at-side .sf-ov-card {",
+			"\tbackdrop-filter: none;",
+			"\tbackground: rgb(from var(--bg-3) r g b / 1);",
+			"}",
+		}, "\n"),
+	},
+	{
+		id = "translucent",
+		label = "Translucent",
+		detail = "Semi-transparent without blur, 0 MB backdrop VRAM",
+		css = table.concat({
+			".sf-layer[data-surface='plugin.bosquejo.explorer'] .sf-overlay.at-side .sf-ov-card {",
+			"\tbackdrop-filter: none;",
+			"\tbackground: color-mix(in srgb, rgb(from var(--bg-3) r g b / 1) 84%, transparent);",
+			"}",
+		}, "\n"),
+	},
+	{
+		id = "frosted",
+		label = "Frosted Blur",
+		detail = "CSS blur(12px) frosted drawer (+8 MB VRAM)",
+		css = table.concat({
+			".sf-layer[data-surface='plugin.bosquejo.explorer'] .sf-overlay.at-side .sf-ov-card {",
+			"\tbackdrop-filter: blur(12px);",
+			"\tbackground: color-mix(in srgb, rgb(from var(--bg-3) r g b / 1) 74%, transparent);",
+			"}",
+		}, "\n"),
+	},
+	{
+		id = "liquid-glass",
+		label = "Liquid Glass",
+		detail = "Tern native glass() refraction over cards (+12 MB VRAM)",
+		css = table.concat({
+			".sf-layer[data-surface='plugin.bosquejo.explorer'] .sf-overlay.at-side .sf-ov-card {",
+			"\tbackdrop-filter: var(--modal-filter);",
+			"\tbackground: var(--modal-fill);",
+			"}",
+		}, "\n"),
+	},
+}
 
 local VALID_HOW: { [string]: How } = {
 	default = "default",
@@ -156,6 +252,102 @@ local function send_block_action(cx: WindowCx, pane_id: number, act: string, val
 	end)
 end
 
+local function find_style(options: { StyleOption }, id: string?, fallback_id: string): StyleOption
+	if type(id) == "string" then
+		for _, opt in ipairs(options) do
+			if opt.id == id then
+				return opt
+			end
+		end
+	end
+	for _, opt in ipairs(options) do
+		if opt.id == fallback_id then
+			return opt
+		end
+	end
+	return options[1]
+end
+
+local function load_appearance(): AppearancePrefs
+	local bg_id: string? = nil
+	local drawer_id: string? = nil
+	local ok, stored = pcall(tern.kv.get, KV_APPEARANCE_KEY)
+	if ok and type(stored) == "table" then
+		if type(stored.bg_style) == "string" then
+			bg_id = stored.bg_style
+		end
+		if type(stored.drawer_style) == "string" then
+			drawer_id = stored.drawer_style
+		end
+	end
+	return {
+		bg_style = find_style(BG_STYLES, bg_id, DEFAULT_BG_STYLE).id,
+		drawer_style = find_style(DRAWER_STYLES, drawer_id, DEFAULT_DRAWER_STYLE).id,
+	}
+end
+
+local function apply_appearance(prefs: AppearancePrefs)
+	local bg = find_style(BG_STYLES, prefs.bg_style, DEFAULT_BG_STYLE)
+	local drawer = find_style(DRAWER_STYLES, prefs.drawer_style, DEFAULT_DRAWER_STYLE)
+	local parts: { string } = {}
+	if bg.css ~= "" then
+		parts[#parts + 1] = bg.css
+	end
+	if drawer.css ~= "" then
+		parts[#parts + 1] = drawer.css
+	end
+	pcall(tern.css, "appearance", table.concat(parts, "\n"))
+end
+
+local function open_style_picker(
+	cx: WindowCx,
+	title: string,
+	options: { StyleOption },
+	current_id: string,
+	on_pick: (prefs: AppearancePrefs, opt: StyleOption) -> string
+)
+	local items: { PickItem } = {}
+	for _, opt in ipairs(options) do
+		items[#items + 1] = {
+			id = opt.id,
+			label = opt.label,
+			detail = opt.detail,
+			icon = "layers",
+			current = opt.id == current_id,
+		}
+	end
+	cx:pick({
+		items = items,
+		placeholder = title,
+		icon = "layers",
+		action = "Apply",
+	}):next(function(picked: PickItem?, _err: string?, cx2: WindowCx?)
+		if picked == nil or cx2 == nil then
+			return
+		end
+		local picked_id = if type(picked.id) == "string" then picked.id else nil
+		if picked_id == nil then
+			return
+		end
+		for _, opt in ipairs(options) do
+			if opt.id == picked_id then
+				local prefs = load_appearance()
+				local message = on_pick(prefs, opt)
+				local ok_save, save_err = pcall(tern.kv.set, KV_APPEARANCE_KEY, prefs)
+				apply_appearance(prefs)
+				if ok_save then
+					cx2:toast("info", "Bosquejo", message)
+				else
+					cx2:toast("warning", "Bosquejo", message .. " (failed to save: " .. tostring(save_err) .. ")")
+				end
+				return
+			end
+		end
+	end)
+end
+
+apply_appearance(load_appearance())
+
 tern.command({
 	id = "open",
 	title = "Open Bosquejo",
@@ -173,6 +365,34 @@ tern.command({
 	group = "Files",
 	run = function(cx: WindowCx)
 		open_bosquejo(cx, resolve_cwd(cx), "beside")
+	end,
+})
+
+tern.command({
+	id = "background-style",
+	title = "Bosquejo: Background Style…",
+	icon = "layers",
+	group = "Bosquejo",
+	run = function(cx: WindowCx)
+		local prefs = load_appearance()
+		open_style_picker(cx, "Bosquejo: Background Style…", BG_STYLES, prefs.bg_style, function(next_prefs: AppearancePrefs, opt: StyleOption): string
+			next_prefs.bg_style = opt.id
+			return "Background style: " .. opt.label
+		end)
+	end,
+})
+
+tern.command({
+	id = "drawer-style",
+	title = "Bosquejo: Preview Drawer Style…",
+	icon = "layers",
+	group = "Bosquejo",
+	run = function(cx: WindowCx)
+		local prefs = load_appearance()
+		open_style_picker(cx, "Bosquejo: Preview Drawer Style…", DRAWER_STYLES, prefs.drawer_style, function(next_prefs: AppearancePrefs, opt: StyleOption): string
+			next_prefs.drawer_style = opt.id
+			return "Preview drawer style: " .. opt.label
+		end)
 	end,
 })
 

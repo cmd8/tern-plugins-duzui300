@@ -36,6 +36,15 @@ tern plugin list
 - **Command Palette.** Run **Open Bosquejo** (`plugin.bosquejo.open`) to open Bosquejo at the focused pane's working directory, or run **Open Bosquejo Beside** (`plugin.bosquejo.open-beside`) to open it in a split.
 - **Block picker.** Create a **Bosquejo** block directly from the palette block list.
 
+## Appearance
+
+Customize Bosquejo's surface and preview drawer live from the Command Palette. Selections persist in `tern.kv` and apply immediately across open Bosquejo panes.
+
+- **Bosquejo: Background Style…** (`plugin.bosquejo.background-style`). Choose **Transparent** (follows Tern window transparency with no extra fill), **Theme (Default)** (matches `--bg-3`), or **Solid** (opaque background even in translucent windows).
+- **Bosquejo: Preview Drawer Style…** (`plugin.bosquejo.drawer-style`). Choose **Solid (Default)** (opaque drawer, 0 MB backdrop VRAM), **Translucent** (semi-transparent without blur, 0 MB backdrop VRAM), **Frosted Blur** (CSS `blur(12px)`, +8 MB VRAM), or **Liquid Glass** (Tern native `glass()` refraction, +12 MB VRAM).
+
+![Bosquejo narrow preview drawer](docs/preview-drawer.png)
+
 ## Keyboard shortcuts
 
 | Key | Action |

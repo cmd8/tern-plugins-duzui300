@@ -581,7 +581,7 @@
 
 .sf-layer[data-surface='plugin.bosquejo.explorer'] .sf-overlay.at-side .sf-ov-card {
 	backdrop-filter: none;
-	background: var(--bg-3);
+	background: rgb(from var(--bg-3) r g b / 1);
 }
 
 .sf-layer[data-surface='plugin.bosquejo.explorer'] [data-role~='bq.del-box'] {
