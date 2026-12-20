@@ -2,7 +2,13 @@
 
 Bosquejo is a spatial directory explorer block for Tern. It projects local folders into a responsive grid of nested cards so you can inspect directory structure, Git status, and file previews without leaving Tern.
 
-![Bosquejo spatial directory explorer](docs/bosquejo.png)
+<p align="center">
+  <img src="docs/bosquejo.png" alt="Bosquejo spatial directory explorer" width="820" />
+</p>
+
+| Compact overview (`c`) | Narrow preview drawer |
+| :---: | :---: |
+| <img src="docs/compact-view.png" alt="Bosquejo compact overview mode" width="390" /> | <img src="docs/preview-drawer.png" alt="Bosquejo narrow preview drawer" width="390" /> |
 
 ## What it does
 
@@ -14,8 +20,6 @@ Bosquejo is a spatial directory explorer block for Tern. It projects local folde
 - **Fuzzy folder jump.** Press `g` or click **Jump** to open Tern's fuzzy folder picker (`cx:pick`) and jump to any directory in the scanned tree.
 - **Safe rename and delete.** Rename validates target names inside the root directory, and delete requires a two-step confirmation overlay.
 - **Silent auto-refresh.** Bosquejo quietly rescans when a pane gains focus, a shell command finishes, or an agent turn finishes, updating only when files or Git status change. Press `r` at any time for a manual rescan.
-
-![Bosquejo compact overview mode](docs/compact-view.png)
 
 ## Install
 
@@ -46,8 +50,6 @@ Customize Bosquejo's surface and preview drawer live from the Command Palette. S
 
 - **Bosquejo: Background Style…** (`plugin.bosquejo.background-style`). Choose **Transparent** (follows Tern window transparency with no extra fill), **Theme (Default)** (matches `--bg-3`), or **Solid** (opaque background even in translucent windows).
 - **Bosquejo: Preview Drawer Style…** (`plugin.bosquejo.drawer-style`). Choose **Solid (Default)** (opaque drawer, 0 MB backdrop VRAM), **Translucent** (semi-transparent without blur, 0 MB backdrop VRAM), **Frosted Blur** (CSS `blur(12px)`, +8 MB VRAM), or **Liquid Glass** (Tern native `glass()` refraction, +12 MB VRAM).
-
-![Bosquejo narrow preview drawer](docs/preview-drawer.png)
 
 ## Keyboard shortcuts
 
