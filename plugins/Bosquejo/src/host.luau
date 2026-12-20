@@ -1927,7 +1927,7 @@ local function build_breadcrumb_bar(state: any, proj: Projection, wide: boolean)
 	})
 end
 
-local function build_cards_pane(state: any, proj: Projection): Node
+local function build_cards_pane(state: any, proj: Projection, in_split: boolean): Node
 	local kids: { Node } = {}
 
 	if not state.snapshot then
@@ -1995,7 +1995,7 @@ local function build_cards_pane(state: any, proj: Projection): Node
 		key = "cards-pane",
 		role = "bq.left",
 		gap = "sm",
-		grow = 1,
+		grow = (not in_split) and 1 or nil,
 		min = { w = 0 },
 	}, kids)
 end
@@ -2153,16 +2153,16 @@ local function build_preview_content(state: any, rel_path: string?): { Node }
 			text = rel_path,
 		})
 	elseif active_tab == "diff" and preview.diff and preview.diff ~= "" then
-		kids[#kids + 1] = ui.node("col", { key = "pbody", role = "bq.preview-body", grow = 1 }, {
-			ui.diff(preview.diff, rel_path),
+		kids[#kids + 1] = ui.node("col", { key = "pbody", role = "bq.preview-body" }, {
+			ui.node("diff", { key = "diff", text = preview.diff, path = rel_path, wrap = false }),
 		})
 	elseif preview.isMedia and active_tab == "primary" then
-		kids[#kids + 1] = ui.node("col", { key = "pbody", role = "bq.preview-body", grow = 1 }, {
+		kids[#kids + 1] = ui.node("col", { key = "pbody", role = "bq.preview-body" }, {
 			ui.node("media", { key = "media", path = preview.absPath }),
 		})
 	elseif preview.kind == "doc" and (ext == "md" or ext == "mdx") and active_tab == "primary" then
 		local abs_dir = resolve_abs_path(state.root, parent_dir(rel_path))
-		kids[#kids + 1] = ui.node("col", { key = "pbody", role = "bq.preview-body", grow = 1 }, {
+		kids[#kids + 1] = ui.node("col", { key = "pbody", role = "bq.preview-body" }, {
 			ui.md(preview.text or "", { cwd = abs_dir, run = false, icons = true, head = "hover" }),
 		})
 	elseif preview.isBinary then
@@ -2179,14 +2179,15 @@ local function build_preview_content(state: any, rel_path: string?): { Node }
 				text = preview.text or "",
 				lang = lang_for_ext(ext),
 				numbers = true,
+				wrap = false,
 			}),
 		}
 		if preview.truncated then
 			body_nodes[#body_nodes + 1] = ui.text({
-				ui.span("Preview truncated at 256 KiB. Open the file to view its full contents.", "muted"),
+				ui.span("Preview truncated at 96 KiB. Open the file to view its full contents.", "muted"),
 			})
 		end
-		kids[#kids + 1] = ui.node("col", { key = "pbody", role = "bq.preview-body", gap = "xs", grow = 1 }, body_nodes)
+		kids[#kids + 1] = ui.node("col", { key = "pbody", role = "bq.preview-body", gap = "xs" }, body_nodes)
 	end
 
 	return kids
@@ -2197,7 +2198,6 @@ local function build_preview_pane(state: any): Node
 		key = "preview-pane",
 		role = "bq.preview",
 		gap = "sm",
-		grow = 1,
 		min = { w = 0 },
 	}, build_preview_content(state, state.selected_path))
 end
@@ -2519,7 +2519,7 @@ local block_def: BlockDef<any> = {
 		local proj = compute_projection(state)
 		local topbar = build_topbar(state)
 		local nav = build_breadcrumb_bar(state, proj, wide)
-		local left_pane = build_cards_pane(state, proj)
+		local left_pane = build_cards_pane(state, proj, wide)
 
 		local body: Node
 		if wide then

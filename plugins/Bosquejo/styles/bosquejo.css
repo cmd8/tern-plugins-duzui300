@@ -22,8 +22,10 @@
 	flex: 1 1 0;
 	flex-direction: column;
 	gap: 10px;
+	height: 100%;
 	min-height: 0;
 	min-width: 0;
+	overflow: hidden;
 }
 
 .sf-main[data-surface='plugin.bosquejo.explorer'] [data-role~='bq.topbar'] {
@@ -48,11 +50,40 @@
 	overflow: visible;
 }
 
+.sf-main[data-surface='plugin.bosquejo.explorer'] .sf-split {
+	flex: 1 1 0;
+	height: 0;
+	min-height: 0;
+	min-width: 0;
+	overflow: hidden;
+}
+
+.sf-main[data-surface='plugin.bosquejo.explorer'] .sf-split > .sf-split-box {
+	height: 100%;
+	min-height: 0;
+}
+
+.sf-main[data-surface='plugin.bosquejo.explorer'] .sf-split-pane {
+	height: 100%;
+	min-height: 0;
+}
+
+.sf-main[data-surface='plugin.bosquejo.explorer'] .sf-split-body {
+	height: 100%;
+	min-height: 0;
+	overflow-y: auto;
+	padding: 6px 10px 14px;
+}
+
 .sf-main[data-surface='plugin.bosquejo.explorer'] [data-role~='bq.left'] {
 	min-height: 0;
 	min-width: 0;
-	overflow-y: auto;
 	padding: 4px 10px 16px 2px;
+}
+
+.sf-main[data-surface='plugin.bosquejo.explorer'] [data-role~='bq.shell'] > [data-role~='bq.left'] {
+	flex: 1 1 0;
+	overflow-y: auto;
 }
 
 .sf-main[data-surface='plugin.bosquejo.explorer'] [data-role~='bq.preview'],
@@ -62,7 +93,6 @@
 	gap: 8px;
 	min-height: 0;
 	min-width: 0;
-	overflow: hidden;
 }
 
 .sf-main[data-surface='plugin.bosquejo.explorer'] [data-role~='bq.preview'] {
@@ -83,12 +113,17 @@
 	padding-bottom: 8px;
 }
 
+.sf-main[data-surface='plugin.bosquejo.explorer'] [data-role~='bq.preview-head'] {
+	background: var(--bg-3);
+	padding-top: 2px;
+	position: sticky;
+	top: 0;
+	z-index: 2;
+}
+
 .sf-main[data-surface='plugin.bosquejo.explorer'] [data-role~='bq.preview-body'],
 .sf-layer[data-surface='plugin.bosquejo.explorer'] [data-role~='bq.preview-body'] {
-	flex: 1 1 0;
-	min-height: 0;
 	min-width: 0;
-	overflow-y: auto;
 	padding-right: 4px;
 }
 
@@ -530,6 +565,11 @@
 	font-size: 11px;
 	gap: 8px;
 	padding-top: 2px;
+}
+
+.sf-layer[data-surface='plugin.bosquejo.explorer'] .sf-overlay.at-side .sf-ov-card {
+	backdrop-filter: none;
+	background: var(--bg-3);
 }
 
 .sf-layer[data-surface='plugin.bosquejo.explorer'] [data-role~='bq.del-box'] {
