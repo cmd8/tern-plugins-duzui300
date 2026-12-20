@@ -8,9 +8,9 @@ Bosquejo is a spatial directory explorer block for Tern. It projects local folde
 
 - **Spatial drill-down cards.** Each directory renders as a card with a file-type composition bar, nested child modules, clickable grandchild chips, and direct file rows. Single-child directory chains collapse into compact paths.
 - **Compact overview mode.** Press `c` or click **Compact** in the top bar to collapse cards into dense module chip summaries and one-line file previews. Expand or collapse any individual card from its right-click menu or by clicking a collapsed card's expand bar.
-- **Git priority sorting.** Directories and files with uncommitted Git changes sort ahead of clean entries. A filter toggle hides clean entries when you only want modified work.
+- **Git priority sorting.** Directories and files with uncommitted Git changes sort ahead of clean entries. A filter toggle hides clean entries when you only want modified work, and automatically selects the **Diff** preview tab while active.
 - **Sibling-jump breadcrumbs.** Click any segment in the breadcrumb bar to climb back up, or open its menu to switch directly to a sibling folder.
-- **Native instant preview.** Selecting a file loads its preview in the right pane (or in a slide-over drawer on narrow panes) using Tern's native code, Markdown, media, and Git diff renderers.
+- **Native instant preview.** Selecting a file loads its preview in the right pane (or in a slide-over drawer on narrow panes) using Tern's native code, Markdown, media, and Git diff renderers. Code and Markdown Raw previews display inline Git gutter marks for added, modified, and deleted lines, and tracked diffs compare against `HEAD` to combine staged and unstaged changes.
 - **Fuzzy folder jump.** Press `g` or click **Jump** to open Tern's fuzzy folder picker (`cx:pick`) and jump to any directory in the scanned tree.
 - **Safe rename and delete.** Rename validates target names inside the root directory, and delete requires a two-step confirmation overlay.
 - **Silent auto-refresh.** Bosquejo quietly rescans when a pane gains focus, a shell command finishes, or an agent turn finishes, updating only when files or Git status change. Press `r` at any time for a manual rescan.

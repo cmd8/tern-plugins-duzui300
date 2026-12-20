@@ -147,6 +147,7 @@ type PreviewData = {
 	lines: number,
 	text: string?,
 	diff: string?,
+	diffMarks: { { line: number, tone: string } }?,
 	git: string?,
 }
 
@@ -478,9 +479,31 @@ local function parse_snapshot(raw: any): Snapshot?
 	}
 end
 
+local VALID_MARK_TONES: { [string]: boolean } = {
+	success = true,
+	warning = true,
+	error = true,
+}
+
 local function parse_preview(raw: any, fallback_path: string, root: string): PreviewData?
 	if type(raw) ~= "table" or raw.ok ~= true then return nil end
 	local rel = type(raw.path) == "string" and raw.path or fallback_path
+	local diff_marks: { { line: number, tone: string } }? = nil
+	if type(raw.diffMarks) == "table" then
+		local parsed_marks: { { line: number, tone: string } } = {}
+		for _, entry in ipairs(raw.diffMarks) do
+			if type(entry) == "table" then
+				local line = entry.line
+				local tone = entry.tone
+				if type(line) == "number" and line >= 1 and math.floor(line) == line and type(tone) == "string" and VALID_MARK_TONES[tone] then
+					parsed_marks[#parsed_marks + 1] = { line = line, tone = tone }
+				end
+			end
+		end
+		if #parsed_marks > 0 then
+			diff_marks = parsed_marks
+		end
+	end
 	return {
 		path = rel,
 		absPath = type(raw.absPath) == "string" and raw.absPath or resolve_abs_path(root, rel),
@@ -492,6 +515,7 @@ local function parse_preview(raw: any, fallback_path: string, root: string): Pre
 		lines = tonumber(raw.lines) or 0,
 		text = type(raw.text) == "string" and raw.text or nil,
 		diff = type(raw.diff) == "string" and raw.diff or nil,
+		diffMarks = diff_marks,
 		git = type(raw.git) == "string" and raw.git or nil,
 	}
 end
@@ -915,6 +939,10 @@ local function dismiss_narrow_drawer(state: any)
 	end
 end
 
+local function default_preview_tab(state: any): string
+	return state.git_only and "diff" or "primary"
+end
+
 local function clear_selection(state: any)
 	cancel_pending_drawer(state)
 	stop_preview(state)
@@ -922,7 +950,7 @@ local function clear_selection(state: any)
 	state.selected_path = nil
 	state.preview = nil
 	state.preview_error = nil
-	state.preview_tab = "primary"
+	state.preview_tab = default_preview_tab(state)
 	state.narrow_preview_open = false
 end
 
@@ -942,14 +970,14 @@ local function load_preview(state: any, cx: BlockCx, rel_path: string, force: bo
 			state.preview = cached
 			state.preview_loading = false
 			state.preview_error = nil
-			state.preview_tab = "primary"
+			state.preview_tab = default_preview_tab(state)
 			return
 		end
 	end
 
 	stop_preview(state)
 	state.selected_path = rel_path
-	state.preview_tab = "primary"
+	state.preview_tab = default_preview_tab(state)
 	state.preview_loading = true
 	state.preview_error = nil
 	if not state.preview or state.preview.path ~= rel_path then
@@ -1067,7 +1095,7 @@ local function ensure_selection_for_view(state: any, cx: BlockCx, cols_override:
 		state.selected_path = next_path
 		state.preview = nil
 		state.preview_error = nil
-		state.preview_tab = "primary"
+		state.preview_tab = default_preview_tab(state)
 		state.preview_loading = true
 		state.preview_debounce_timer = track_timer(state, PREVIEW_DEBOUNCE_MS, function()
 			state.preview_debounce_timer = nil
@@ -2470,14 +2498,18 @@ local function build_preview_content(state: any, rel_path: string?): { Node }
 			text = "Cannot preview binary content inline. Press Enter to open externally.",
 		})
 	else
+		local code_props: { [string]: any } = {
+			key = "code",
+			text = preview.text or "",
+			lang = lang_for_ext(ext),
+			numbers = true,
+			wrap = false,
+		}
+		if preview.diffMarks and #preview.diffMarks > 0 then
+			code_props.marks = preview.diffMarks
+		end
 		local body_nodes: { Node } = {
-			ui.node("code", {
-				key = "code",
-				text = preview.text or "",
-				lang = lang_for_ext(ext),
-				numbers = true,
-				wrap = false,
-			}),
+			ui.node("code", code_props),
 		}
 		if preview.truncated then
 			body_nodes[#body_nodes + 1] = ui.text({
@@ -2787,7 +2819,7 @@ local block_def: BlockDef<any> = {
 			pending_drawer_timer = nil,
 			pending_drawer_path = nil,
 			preview = nil,
-			preview_tab = "primary",
+			preview_tab = (restore_saved and saved.git_only == true) and "diff" or "primary",
 			preview_loading = false,
 			preview_error = nil,
 			preview_seq = 0,
@@ -2979,6 +3011,7 @@ local block_def: BlockDef<any> = {
 				return true
 			elseif state.git_only then
 				state.git_only = false
+				state.preview_tab = default_preview_tab(state)
 				ensure_selection_for_view(state, cx, nil, true)
 				return true
 			end
@@ -3055,7 +3088,10 @@ local block_def: BlockDef<any> = {
 			if is_filtered_mode(state) then
 				state.query = ""
 				state.search_cursor = 0
-				state.git_only = false
+				if state.git_only then
+					state.git_only = false
+					state.preview_tab = default_preview_tab(state)
+				end
 			end
 			ensure_selection_for_view(state, cx, nil, true)
 			return
@@ -3064,7 +3100,10 @@ local block_def: BlockDef<any> = {
 			set_drill_path(state, val)
 			state.query = ""
 			state.search_cursor = 0
-			state.git_only = false
+			if state.git_only then
+				state.git_only = false
+				state.preview_tab = default_preview_tab(state)
+			end
 			ensure_selection_for_view(state, cx, nil, true)
 			return
 		elseif act == "drill-up" then
@@ -3103,6 +3142,7 @@ local block_def: BlockDef<any> = {
 			return
 		elseif act == "toggle-git" then
 			state.git_only = not state.git_only
+			state.preview_tab = default_preview_tab(state)
 			ensure_selection_for_view(state, cx, nil, true)
 			return
 		elseif act == "toggle-hidden" then
@@ -3127,13 +3167,13 @@ local block_def: BlockDef<any> = {
 			cancel_pending_drawer(state)
 			local norm = normalize_root(val)
 			if norm ~= "" then
+				state.git_only = false
 				clear_selection(state)
 				clear_preview_cache(state)
 				state.root = norm
 				state.drill_path = ""
 				state.query = ""
 				state.search_cursor = 0
-				state.git_only = false
 				state.expanded_cards = {}
 				state.expanded_ver = (state.expanded_ver or 0) + 1
 				state.card_overrides = {}

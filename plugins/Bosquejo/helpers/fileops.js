@@ -17,8 +17,11 @@ const {
 const MAX_PREVIEW_BYTES = 96 * 1024;
 const BINARY_PROBE_BYTES = 8 * 1024;
 const MAX_UNTRACKED_DIFF_BYTES = 64 * 1024;
+const MAX_DIFF_MARKS = 500;
 const GIT_TIMEOUT_MS = 3000;
 const TRACKED_DIFF_STATUSES = new Set(["M", "A", "D", "R"]);
+const HUNK_HEADER_RE = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/;
+const MARK_TONE_PRIORITY = { error: 1, success: 2, warning: 3 };
 
 const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 
@@ -256,6 +259,88 @@ function countLines(text) {
   return text.charCodeAt(text.length - 1) === 10 ? count : count + 1;
 }
 
+function parseDiffMarks(diffText, totalLines) {
+  if (!diffText || typeof diffText !== "string" || totalLines <= 0) {
+    return [];
+  }
+
+  const marksByLine = new Map();
+  let inHunk = false;
+  let newLine = 1;
+  let delCount = 0;
+  let addLines = [];
+
+  function setMark(line, tone) {
+    if (line < 1 || line > totalLines) return;
+    const prev = marksByLine.get(line);
+    if (!prev || MARK_TONE_PRIORITY[tone] > MARK_TONE_PRIORITY[prev]) {
+      marksByLine.set(line, tone);
+    }
+  }
+
+  function flush() {
+    if (addLines.length > 0 && delCount === 0) {
+      for (let i = 0; i < addLines.length; i++) {
+        setMark(addLines[i], "success");
+      }
+    } else if (addLines.length > 0 && delCount > 0) {
+      const modCount = Math.min(addLines.length, delCount);
+      for (let i = 0; i < modCount; i++) {
+        setMark(addLines[i], "warning");
+      }
+      for (let i = modCount; i < addLines.length; i++) {
+        setMark(addLines[i], "success");
+      }
+    } else if (delCount > 0 && totalLines > 0) {
+      setMark(Math.max(1, Math.min(totalLines, newLine)), "error");
+    }
+    delCount = 0;
+    addLines = [];
+  }
+
+  const rawLines = diffText.split(/\r?\n/);
+  for (let i = 0; i < rawLines.length; i++) {
+    const line = rawLines[i];
+    const hunkMatch = HUNK_HEADER_RE.exec(line);
+    if (hunkMatch) {
+      flush();
+      inHunk = true;
+      newLine = Number(hunkMatch[1]);
+      continue;
+    }
+
+    if (!inHunk) {
+      continue;
+    }
+
+    if (line.startsWith("\\")) {
+      continue;
+    }
+    if (line.startsWith("-")) {
+      delCount += 1;
+    } else if (line.startsWith("+")) {
+      addLines.push(newLine);
+      newLine += 1;
+    } else if (line.startsWith(" ") || line === "") {
+      flush();
+      newLine += 1;
+    } else {
+      flush();
+      inHunk = false;
+    }
+  }
+  flush();
+
+  const sortedLines = Array.from(marksByLine.keys()).sort((a, b) => a - b);
+  const limit = Math.min(sortedLines.length, MAX_DIFF_MARKS);
+  const marks = new Array(limit);
+  for (let i = 0; i < limit; i++) {
+    const line = sortedLines[i];
+    marks[i] = { line, tone: marksByLine.get(line) };
+  }
+  return marks;
+}
+
 function parsePreviewArgs(args) {
   let noGit = false;
   const positional = [];
@@ -344,13 +429,17 @@ function handlePreview(args) {
     ? { isGitRepo: false, status: null }
     : queryGitForFile(rootReal, target.targetReal);
   let diff = null;
+  let diffMarks = [];
 
   if (gitInfo.isGitRepo && shouldReadText && !isBinary && gitInfo.status !== null) {
     let rawDiff = "";
     if (TRACKED_DIFF_STATUSES.has(gitInfo.status)) {
-      rawDiff = runGitDiff(rootReal, ["diff", "--", target.targetReal]);
+      rawDiff = runGitDiff(rootReal, ["diff", "HEAD", "--", target.targetReal]);
       if (!rawDiff) {
         rawDiff = runGitDiff(rootReal, ["diff", "--cached", "--", target.targetReal]);
+      }
+      if (!rawDiff) {
+        rawDiff = runGitDiff(rootReal, ["diff", "--", target.targetReal]);
       }
     } else if (
       gitInfo.status === "U" &&
@@ -360,6 +449,7 @@ function handlePreview(args) {
       rawDiff = synthesizeUntrackedDiff(target.relPath, text);
     }
     if (rawDiff) {
+      diffMarks = parseDiffMarks(rawDiff, lines);
       diff = truncateUtf8Bytes(rawDiff, MAX_PREVIEW_BYTES);
     }
   }
@@ -376,6 +466,7 @@ function handlePreview(args) {
     mtimeMs: Math.trunc(stat.mtimeMs),
     text,
     diff,
+    diffMarks,
     git: gitInfo.status,
   });
 }
