@@ -3,9 +3,9 @@
 A Tern plugin block that unifies Claude Code, Antigravity, Pi, omp and Carly session histories into one fast, searchable manager with instant resume, live-agent tracking, widget-bar quick access and Carly integration.
 
 <p align="center">
-  <img src="docs/session-manager.png" alt="Agent Sessions list" height="460" />
+  <img src="docs/full-preview.png" alt="Agent Sessions full split preview" height="420" />
   &nbsp;&nbsp;
-  <img src="docs/session-detail.png" alt="Session detail" height="460" />
+  <img src="docs/compact-view.png" alt="Agent Sessions compact view with ACP and TUI menu" height="420" />
 </p>
 
 ## Features
@@ -14,8 +14,9 @@ A Tern plugin block that unifies Claude Code, Antigravity, Pi, omp and Carly ses
 - **Instant recent view**: opens directly into expanded `Today`, `Yesterday`, `This Week` and `Older` groups with relative timestamps, 1-click grouping (`Recent | Agent | Folder | Tag`), segmented agent filter tabs (`All | Claude | Agy | omp | Pi | Carly`) and a 1-click **This folder** filter seeded from the focused pane.
 - **Fast streaming scan with persistent cache**: `scan.js --ndjson` streams sessions incrementally as each store finishes and caches `(mtimeMs, size)` metadata in `scan-cache.json` under `tern.plugin.data` so unchanged `.jsonl` files are not re-parsed.
 - **Live agent awareness**: active agent panes show a live status dot and a **Focus** button instead of spawning duplicates.
+- **ACP chat by default, vanilla TUI on demand**: resuming Claude Code or Antigravity sessions opens in Tern ACP chat (`tern acp`), and omp sessions open in Tern native chat (`omp --resume`). Click the compact terminal button beside **Resume** (or **TUI** in the detail bar / **Resume as TUI** in the context menu) to launch the vanilla terminal TUI via `tern plain`.
 - **Safe by default**:
-  - Resumed sessions default to **Safe resume** (permission prompts enabled). Toggle **Bypass permissions** in the dock to opt into skip-permission flags, persisted in `tern.kv`.
+  - Resumed sessions default to **Safe resume** (permission prompts enabled). Toggle **Bypass permissions** in the dock to opt into skip-permission flags for both ACP and TUI launches, persisted in `tern.kv`.
   - Transcript Markdown renders with `run = false`, so code blocks in historical transcripts cannot execute on a single click.
   - Permanent deletion runs behind a glass modal overlay that lists exact target paths, warns and guards against active or recently modified (<60 s) sessions, and removes batch targets in one `delete.js --batch` process.
 - **Quick Resume picker**: run **Quick resume agent session** (`plugin.agent-sessions.quick-resume`) from the palette to jump into live or recent sessions in under two seconds without opening the full panel.
@@ -25,12 +26,12 @@ A Tern plugin block that unifies Claude Code, Antigravity, Pi, omp and Carly ses
 
 ## Where sessions come from
 
-| Agent | Session files | Safe resume command | Bypass resume command |
+| Agent | Session files | Default resume (ACP / Tern chat) | Vanilla TUI resume (`tern plain`) |
 | --- | --- | --- | --- |
-| Claude Code | `~/.claude/projects/<project>/<id>.jsonl` | `claude --resume <id>` | `claude --resume <id> --dangerously-skip-permissions` |
-| Antigravity | `~/.gemini/antigravity{,-cli}/conversation_summaries.db`, plus `brain/<id>/.system_generated/logs/transcript_full.jsonl` (or numeric chunks under `chunks/transcript_full/`) | `agy --conversation <id>` | `agy --conversation <id> --dangerously-skip-permissions` |
-| Pi | `~/.pi/agent/sessions/<project>/<time>_<id>.jsonl` | `pi --session <id>` | `pi --session <id>` |
-| omp | `~/.omp/agent/sessions/<project>/<time>_<id>.jsonl` | `omp --resume <id>` | `omp --resume <id> --approval-mode=yolo` |
+| Claude Code | `~/.claude/projects/<project>/<id>.jsonl` | `tern acp claude --resume <id>` (`--mode bypassPermissions` in bypass mode) | `tern plain claude --resume <id>` (`--dangerously-skip-permissions` in bypass mode) |
+| Antigravity | `~/.gemini/antigravity{,-cli}/conversation_summaries.db`, plus `brain/<id>/.system_generated/logs/transcript_full.jsonl` (or numeric chunks under `chunks/transcript_full/`) | `tern acp agy --resume <id>` (`--mode auto` in bypass mode) | `tern plain agy --conversation <id>` (`--dangerously-skip-permissions` in bypass mode) |
+| omp | `~/.omp/agent/sessions/<project>/<time>_<id>.jsonl` | `omp --resume <id>` (`--approval-mode=yolo` in bypass mode) | `tern plain omp --resume <id>` (`--approval-mode=yolo` in bypass mode) |
+| Pi | `~/.pi/agent/sessions/<project>/<time>_<id>.jsonl` | `pi --session <id>` (TUI only) | `pi --session <id>` |
 | Carly | `%LOCALAPPDATA%\Tern\carly\main\sessions\<time>_<id>.jsonl` on Windows; `~/Library/Application Support/Tern/...` on macOS; `~/.local/share/Tern/...` on Linux | Read-only (Open / Copy path / Continue in Carly) | Read-only |
 
 Agent stores are opened read-only except during an explicitly confirmed delete.
@@ -61,7 +62,7 @@ Requires Tern 0.9+ and Node.js 22.13+ (or 23.4+) for built-in `node:sqlite`. Wit
 ### Inside the Agent Sessions block
 
 - **Navigate**: `Up`/`Down` (or `j`/`k`) move selection, `Enter` opens or resumes, `/` focuses the inline search bar, `r` rescans, `Escape` clears search or exits detail/select mode.
-- **Row actions**: each row shows one primary button (**Focus**, **Resume** or **Open**). Right-click any row for **Copy command**, **Copy path**, **Continue in Carly**, **Rename…**, **Edit tags…**, **Hide**/**Unhide** and **Delete…**.
+- **Row actions**: each row aligns its primary button (**Focus**, **Resume** or **Open**) in a fixed right-hand column, with a compact terminal button beside **Resume** to launch as vanilla TUI for Claude Code, Antigravity and omp. Right-click any row for **Resume in ACP chat** / **Resume in Tern chat**, **Resume as TUI**, **Copy ACP command** / **Copy chat command**, **Copy TUI command**, **Copy path**, **Continue in Carly**, **Rename…**, **Edit tags…**, **Hide**/**Unhide** and **Delete…**.
 - **Batch delete**: click **Select** in the dock, pick rows (or **Select all**), then click **Delete selected…** to review targets in the modal overlay.
 - **Permission mode**: click **Safe resume** / **Bypass permissions** in the dock to toggle skip-permission flags for future resumes.
 

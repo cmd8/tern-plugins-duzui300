@@ -223,9 +223,47 @@ local function label_of(state: any, s: any): string
 	return "(untitled)"
 end
 
+type AgentResumeCap = {
+	tui_alt: boolean,
+	resume_label: string,
+	resume_tip: string,
+	copy_label: string,
+}
+
+local AGENT_RESUME_CAP: { [string]: AgentResumeCap } = {
+	claude = {
+		tui_alt = true,
+		resume_label = "Resume in ACP chat",
+		resume_tip = "Resume in Tern ACP chat",
+		copy_label = "Copy ACP command",
+	},
+	antigravity = {
+		tui_alt = true,
+		resume_label = "Resume in ACP chat",
+		resume_tip = "Resume in Tern ACP chat",
+		copy_label = "Copy ACP command",
+	},
+	omp = {
+		tui_alt = true,
+		resume_label = "Resume in Tern chat",
+		resume_tip = "Resume in Tern native chat",
+		copy_label = "Copy chat command",
+	},
+	pi = {
+		tui_alt = false,
+		resume_label = "Resume in new tab",
+		resume_tip = "Resume in terminal",
+		copy_label = "Copy command",
+	},
+}
+
+local function resume_cap(s: any): AgentResumeCap?
+	if not safe_id(s.id) then return nil end
+	return AGENT_RESUME_CAP[s.agent]
+end
+
 local function is_resumable(s: any): boolean
-	if not safe_id(s.id) then return false end
-	return s.agent == "claude" or s.agent == "antigravity" or s.agent == "omp" or s.agent == "pi"
+	return resume_cap(s) ~= nil
 end
 
 local function program_to_agent(program: string?, command: string?): string?
@@ -852,7 +890,7 @@ local function execute_delete(state: any, cx: BlockCx)
 	end
 end
 
-local function trigger_resume(state: any, cx: BlockCx, s: any)
+local function trigger_resume(state: any, cx: BlockCx, s: any, mode: string?)
 	cx:open(encode_link("resume", {
 		agent = s.agent,
 		id = s.id,
@@ -860,10 +898,11 @@ local function trigger_resume(state: any, cx: BlockCx, s: any)
 		cwd = s.cwd or "",
 		path = s.path or "",
 		bypass = state.prefs.bypass_permissions == true,
+		mode = mode or "acp",
 	}))
 end
 
-local function trigger_copy_cmd(state: any, cx: BlockCx, s: any)
+local function trigger_copy_cmd(state: any, cx: BlockCx, s: any, mode: string?)
 	if is_resumable(s) then
 		cx:open(encode_link("copy_cmd", {
 			agent = s.agent,
@@ -871,6 +910,7 @@ local function trigger_copy_cmd(state: any, cx: BlockCx, s: any)
 			cwd = s.cwd or "",
 			path = s.path or "",
 			bypass = state.prefs.bypass_permissions == true,
+			mode = mode or "acp",
 		}))
 	elseif s.path and s.path ~= "" then
 		cx:copy(s.path)
@@ -894,9 +934,16 @@ local function row_context_menu(state: any, s: any, live: any): { any }
 	if live then
 		items[#items + 1] = { id = "focus=" .. tostring(live.pane), label = "Focus live pane", icon = "terminal" }
 	end
-	if is_resumable(s) then
-		items[#items + 1] = { id = "resume=" .. k, label = "Resume in new tab", icon = "play" }
-		items[#items + 1] = { id = "copy-cmd=" .. k, label = "Copy command", icon = "copy" }
+	local cap = resume_cap(s)
+	if cap then
+		items[#items + 1] = { id = "resume=" .. k, label = cap.resume_label, icon = "play" }
+		if cap.tui_alt then
+			items[#items + 1] = { id = "resume-tui=" .. k, label = "Resume as TUI", icon = "terminal" }
+		end
+		items[#items + 1] = { id = "copy-cmd=" .. k, label = cap.copy_label, icon = "copy" }
+		if cap.tui_alt then
+			items[#items + 1] = { id = "copy-tui-cmd=" .. k, label = "Copy TUI command", icon = "terminal" }
+		end
 	end
 	if s.path and s.path ~= "" then
 		items[#items + 1] = { id = "copy-path=" .. k, label = "Copy path", icon = "file" }
@@ -990,39 +1037,55 @@ local function build_row(state: any, s: any, live_map: { [string]: any }, is_sel
 	end
 
 	kids[#kids + 1] = ui.node("icon", { key = "ico", name = agent_icon(s.agent), tone = live and "accent" or nil })
-	kids[#kids + 1] = ui.node("col", { key = "info", gap = "xs", grow = 1, shrink = 1, min = { w = 0 } }, {
+	kids[#kids + 1] = ui.node("col", { key = "info", role = "as.row-info", gap = "xs", grow = 1, shrink = 1, min = { w = 0 } }, {
 		ui.text(title_spans),
 		ui.text(meta_spans),
 	})
 
 	if not state.selecting then
-		local primary_btn: Node
+		local cap = resume_cap(s)
+		local act_btns: { Node } = {}
+		if not live and cap and cap.tui_alt then
+			act_btns[#act_btns + 1] = ui.button("", {
+				key = "act-tui",
+				role = "as.tui-act",
+				icon = "terminal",
+				size = "sm",
+				variant = "quiet",
+				title = "Resume as vanilla TUI",
+				actions = { click = "resume-tui=" .. k },
+			})
+		end
 		if live then
-			primary_btn = ui.button("Focus", {
+			act_btns[#act_btns + 1] = ui.button("Focus", {
 				key = "act",
+				role = "as.primary-act",
 				icon = "terminal",
 				size = "sm",
 				variant = is_selected and "primary" or "default",
 				actions = { click = "focus=" .. tostring(live.pane) },
 			})
-		elseif is_resumable(s) then
-			primary_btn = ui.button("Resume", {
+		elseif cap then
+			act_btns[#act_btns + 1] = ui.button("Resume", {
 				key = "act",
+				role = "as.primary-act",
 				icon = "play",
 				size = "sm",
 				variant = is_selected and "primary" or "default",
+				title = cap.resume_tip,
 				actions = { click = "resume=" .. k },
 			})
 		else
-			primary_btn = ui.button("Open", {
+			act_btns[#act_btns + 1] = ui.button("Open", {
 				key = "act",
+				role = "as.primary-act",
 				icon = "file",
 				size = "sm",
 				variant = is_selected and "primary" or "default",
 				actions = { click = "open=" .. k },
 			})
 		end
-		kids[#kids + 1] = primary_btn
+		kids[#kids + 1] = ui.node("row", { key = "acts", role = "as.row-acts", gap = "xs", align = "center" }, act_btns)
 	end
 
 	return ui.node("row", {
@@ -1097,21 +1160,31 @@ local function build_detail_panel(state: any, s: any, live_map: { [string]: any 
 	}
 
 	if wide then
+		local cap = resume_cap(s)
 		local action_btns: { Node } = {}
 		if live then
 			action_btns[#action_btns + 1] = ui.button("Focus", {
 				key = "d-focus", icon = "terminal", size = "sm", variant = "primary",
 				actions = { click = "focus=" .. tostring(live.pane) },
 			})
-		elseif is_resumable(s) then
+		elseif cap then
 			action_btns[#action_btns + 1] = ui.button("Resume", {
 				key = "d-resume", icon = "play", size = "sm", variant = "primary",
+				title = cap.resume_tip,
 				actions = { click = "resume=" .. k },
 			})
+			if cap.tui_alt then
+				action_btns[#action_btns + 1] = ui.button("TUI", {
+					key = "d-resume-tui", icon = "terminal", size = "sm", variant = "quiet",
+					title = "Resume as vanilla TUI",
+					actions = { click = "resume-tui=" .. k },
+				})
+			end
 		end
-		if is_resumable(s) then
+		if cap then
 			action_btns[#action_btns + 1] = ui.button("Copy", {
 				key = "d-copy", icon = "copy", size = "sm", variant = "quiet",
+				title = cap.copy_label,
 				actions = { click = "copy-cmd=" .. k },
 			})
 		elseif s.path and s.path ~= "" then
@@ -1261,16 +1334,20 @@ local function build_dock(state: any, cx: BlockCx, wide: boolean, total_items: n
 		if s then
 			local k = key_of(s)
 			local live = live_map[k]
+			local cap = resume_cap(s)
 			local btns: { Node } = {
 				ui.button("Back", { key = "back", icon = "arrow-left", size = "sm", variant = "quiet", keys = { "esc" }, actions = { click = "back" } }),
 			}
 			if live then
 				btns[#btns + 1] = ui.button("Focus", { key = "focus", icon = "terminal", size = "sm", variant = "primary", actions = { click = "focus=" .. tostring(live.pane) } })
-			elseif is_resumable(s) then
-				btns[#btns + 1] = ui.button("Resume", { key = "resume", icon = "play", size = "sm", variant = "primary", actions = { click = "resume=" .. k } })
+			elseif cap then
+				btns[#btns + 1] = ui.button("Resume", { key = "resume", icon = "play", size = "sm", variant = "primary", title = cap.resume_tip, actions = { click = "resume=" .. k } })
+				if cap.tui_alt then
+					btns[#btns + 1] = ui.button("TUI", { key = "resume-tui", icon = "terminal", size = "sm", variant = "quiet", title = "Resume as vanilla TUI", actions = { click = "resume-tui=" .. k } })
+				end
 			end
-			if is_resumable(s) then
-				btns[#btns + 1] = ui.button("Copy", { key = "copy", icon = "copy", size = "sm", variant = "quiet", actions = { click = "copy-cmd=" .. k } })
+			if cap then
+				btns[#btns + 1] = ui.button("Copy", { key = "copy", icon = "copy", size = "sm", variant = "quiet", title = cap.copy_label, actions = { click = "copy-cmd=" .. k } })
 			elseif s.path and s.path ~= "" then
 				btns[#btns + 1] = ui.button("Copy path", { key = "copypath", icon = "copy", size = "sm", variant = "quiet", actions = { click = "copy-path=" .. k } })
 			end
@@ -1602,11 +1679,11 @@ local block_def: BlockDef<any> = {
 			}),
 		})
 
-		local function agent_tab_label(name: string, n: number): { any }
+		local function agent_tab_item(id: string, name: string, n: number): any
 			if n > 0 then
-				return { ui.span(name .. " "), ui.span(tostring(n), "muted mono") }
+				return { id = id, label = name, badge = tostring(n) }
 			end
-			return { ui.span(name) }
+			return { id = id, label = name }
 		end
 
 		local agent_tabs = ui.node("tabs", {
@@ -1614,12 +1691,12 @@ local block_def: BlockDef<any> = {
 			variant = "segmented",
 			active = state.agent_filter,
 			items = {
-				{ id = "all", label = agent_tab_label("All", counts.all or 0) },
-				{ id = "claude", label = agent_tab_label("Claude", counts.claude or 0) },
-				{ id = "antigravity", label = agent_tab_label("Agy", counts.antigravity or 0) },
-				{ id = "omp", label = agent_tab_label("omp", counts.omp or 0) },
-				{ id = "pi", label = agent_tab_label("Pi", counts.pi or 0) },
-				{ id = "carly", label = agent_tab_label("Carly", counts.carly or 0) },
+				agent_tab_item("all", "All", counts.all or 0),
+				agent_tab_item("claude", "Claude", counts.claude or 0),
+				agent_tab_item("antigravity", "Agy", counts.antigravity or 0),
+				agent_tab_item("omp", "omp", counts.omp or 0),
+				agent_tab_item("pi", "Pi", counts.pi or 0),
+				agent_tab_item("carly", "Carly", counts.carly or 0),
 			},
 		})
 
@@ -1986,8 +2063,12 @@ local block_def: BlockDef<any> = {
 			state.selected[k] = (not state.selected[k]) or nil
 		elseif act == "resume" then
 			trigger_resume(state, cx, s)
+		elseif act == "resume-tui" then
+			trigger_resume(state, cx, s, "tui")
 		elseif act == "copy-cmd" then
 			trigger_copy_cmd(state, cx, s)
+		elseif act == "copy-tui-cmd" then
+			trigger_copy_cmd(state, cx, s, "tui")
 		elseif act == "copy-path" then
 			if s.path and s.path ~= "" then
 				cx:copy(s.path)

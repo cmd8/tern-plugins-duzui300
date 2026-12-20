@@ -28,6 +28,8 @@
 }
 
 .sf-main[data-surface='plugin.agent-sessions.manager'] [data-role='as.row'] {
+	width: 100%;
+	box-sizing: border-box;
 	padding: 7px 10px;
 	border-radius: var(--r-ctl, 6px);
 	border-left: 2px solid transparent;
@@ -39,10 +41,32 @@
 }
 
 .sf-main[data-surface='plugin.agent-sessions.manager'] [data-role='as.row.sel'] {
+	width: 100%;
+	box-sizing: border-box;
 	padding: 7px 10px;
 	border-radius: var(--r-ctl, 6px);
 	border-left: 2px solid var(--accent);
 	background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+.sf-main[data-surface='plugin.agent-sessions.manager'] [data-role='as.row-info'] {
+	flex: 1 1 0;
+	min-width: 0;
+	overflow: hidden;
+}
+
+.sf-main[data-surface='plugin.agent-sessions.manager'] [data-role='as.row-acts'] {
+	flex-shrink: 0;
+	margin-left: auto;
+}
+
+.sf-main[data-surface='plugin.agent-sessions.manager'] [data-role='as.primary-act'] {
+	min-width: 82px;
+	justify-content: center;
+}
+
+.sf-main[data-surface='plugin.agent-sessions.manager'] [data-role='as.tui-act'] {
+	flex-shrink: 0;
 }
 
 .sf-main[data-surface='plugin.agent-sessions.manager'] [data-role='as.live-dot'] {

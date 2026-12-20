@@ -254,19 +254,46 @@ local function bypass_enabled(): boolean
 	return prefs.bypass_permissions == true
 end
 
-local function resume_cmd(agent: string, id: string, bypass: boolean): string?
+type ResumeMode = "acp" | "tui"
+
+type ResumeModeSpec = {
+	cmd: string,
+	bypass_flag: string?,
+}
+
+local RESUME_SPEC: { [string]: { acp: ResumeModeSpec, tui: ResumeModeSpec } } = {
+	claude = {
+		acp = { cmd = "tern acp claude --resume ", bypass_flag = " --mode bypassPermissions" },
+		tui = { cmd = "tern plain claude --resume ", bypass_flag = " --dangerously-skip-permissions" },
+	},
+	antigravity = {
+		acp = { cmd = "tern acp agy --resume ", bypass_flag = " --mode auto" },
+		tui = { cmd = "tern plain agy --conversation ", bypass_flag = " --dangerously-skip-permissions" },
+	},
+	omp = {
+		acp = { cmd = "omp --resume ", bypass_flag = " --approval-mode=yolo" },
+		tui = { cmd = "tern plain omp --resume ", bypass_flag = " --approval-mode=yolo" },
+	},
+	pi = {
+		acp = { cmd = "pi --session " },
+		tui = { cmd = "pi --session " },
+	},
+}
+
+local function normalize_resume_mode(mode: any): ResumeMode
+	return mode == "tui" and "tui" or "acp"
+end
+
+local function resume_cmd(agent: string, id: string, bypass: boolean, mode: string?): string?
 	local sid = safe_id(id)
 	if not sid then return nil end
-	if agent == "claude" then
-		return bypass and ("claude --resume " .. sid .. " --dangerously-skip-permissions") or ("claude --resume " .. sid)
-	elseif agent == "antigravity" then
-		return bypass and ("agy --conversation " .. sid .. " --dangerously-skip-permissions") or ("agy --conversation " .. sid)
-	elseif agent == "omp" then
-		return bypass and ("omp --resume " .. sid .. " --approval-mode=yolo") or ("omp --resume " .. sid)
-	elseif agent == "pi" then
-		return "pi --session " .. sid
+	local spec = RESUME_SPEC[agent]
+	if not spec then return nil end
+	local entry = spec[normalize_resume_mode(mode)]
+	if bypass and entry.bypass_flag then
+		return entry.cmd .. sid .. entry.bypass_flag
 	end
-	return nil
+	return entry.cmd .. sid
 end
 
 local function shell_quote_dir(shell: string?, cwd: string): string
@@ -400,9 +427,9 @@ local function open_manager(cx: WindowCx)
 	end
 end
 
-local function resume_session(cx: WindowCx, s: any, bypass_override: boolean?)
+local function resume_session(cx: WindowCx, s: any, bypass_override: boolean?, mode_override: string?)
 	local bypass = if bypass_override ~= nil then bypass_override else bypass_enabled()
-	local cmd = resume_cmd(s.agent or "", s.id or "", bypass)
+	local cmd = resume_cmd(s.agent or "", s.id or "", bypass, mode_override)
 	if not cmd then
 		if s.path and s.path ~= "" then
 			cx:copy(s.path)
@@ -637,10 +664,11 @@ tern.route.link(function(link, cx)
 	if type(data) ~= "table" then data = {} end
 
 	if action == "resume" then
-		resume_session(cx, data, data.bypass)
+		resume_session(cx, data, data.bypass, data.mode)
 	elseif action == "copy_cmd" then
 		local bypass = if data.bypass ~= nil then data.bypass else bypass_enabled()
-		local cmd = resume_cmd(data.agent or "", data.id or "", bypass)
+		local mode = normalize_resume_mode(data.mode)
+		local cmd = resume_cmd(data.agent or "", data.id or "", bypass, mode)
 		if cmd then
 			local cwd = normalize_path(data.cwd)
 			local prefix = ""
@@ -650,7 +678,7 @@ tern.route.link(function(link, cx)
 				prefix = shell_quote_dir(shell, cwd) .. "\n"
 			end
 			cx:copy(prefix .. cmd)
-			cx:toast("info", "Copied resume command", cmd)
+			cx:toast("info", mode == "tui" and "Copied TUI resume command" or "Copied resume command", cmd)
 		elseif data.path and data.path ~= "" then
 			cx:copy(data.path)
 			cx:toast("info", "Copied transcript path", data.path)
