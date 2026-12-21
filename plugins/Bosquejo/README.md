@@ -89,3 +89,4 @@ Delete never removes a file or directory on a single press:
 - **Local folders only.** Remote SSH or non-local hosts are not supported. Clicking the Files pane button or running a Bosquejo command on a remote host shows an error toast.
 - **Requires Node in `PATH`.** Directory scanning (`helpers/scan.js`) and preview or file mutations (`helpers/fileops.js`) run through `node` with zero third-party packages.
 - **Scan cap and ignore rules.** Scanning skips `.git`, `node_modules`, common build directories, and patterns in the root `.gitignore`, and caps large trees so renders stay responsive.
+- **Design tradeoffs and SDK limits.** See [DESIGN_NOTES.md](docs/DESIGN_NOTES.md) for why Bosquejo cannot replace Tern's built-in Files block, why narrow previews keep a 160 ms double-click guard, and why `[[blocks]]` cannot stay pinned across tabs or sessions.
