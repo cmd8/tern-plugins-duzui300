@@ -45,7 +45,8 @@ type StyleOption = {
 local SORT_OPTIONS: { SortOption } = {
 	{ id = "git", label = "Git priority", default_dir = "desc" },
 	{ id = "name", label = "Name", default_dir = "asc" },
-	{ id = "size", label = "Size", default_dir = "desc" },
+	{ id = "size", label = "File size", default_dir = "desc" },
+	{ id = "card_size", label = "Card size", default_dir = "desc" },
 	{ id = "modified", label = "Modified", default_dir = "desc" },
 	{ id = "created", label = "Created", default_dir = "desc" },
 	{ id = "manual", label = "Manual (drag)", default_dir = "asc" },
@@ -1023,6 +1024,51 @@ local function compare_names(a: string, b: string, dir: string): number
 	return la > lb and -1 or 1
 end
 
+local function card_visual_weight(snapshot: Snapshot?, node: DirNode): number
+	local child_count = #node.childPaths
+	local file_count = #node.files
+	if child_count == 0 then
+		if file_count == 0 then
+			return 32
+		end
+		return math.min(file_count, LEAF_CLAMP) * 28 + (file_count > LEAF_CLAMP and 28 or 0)
+	end
+	if snapshot == nil then
+		return child_count * 70 + math.min(file_count, LEAF_CLAMP) * 28
+	end
+
+	local weight = 0
+	if file_count > 0 then
+		weight += math.min(file_count, DIRECT_STRIP_CLAMP) * 28
+			+ (file_count > DIRECT_STRIP_CLAMP and 28 or 0)
+			+ 16
+	end
+
+	local visible_subs = math.min(child_count, SUB_CLAMP)
+	for i = 1, visible_subs do
+		local cp = node.childPaths[i]
+		local col = collapse_chain(snapshot.nodes, cp)
+		local snode = if col then col.node else snapshot.nodes[cp]
+		weight += 58
+		if snode and #snode.childPaths > 0 then
+			weight += 24 * math.ceil(math.min(#snode.childPaths, CHIP_CLAMP) / 3)
+		else
+			weight += 18
+		end
+	end
+
+	if child_count > SUB_CLAMP then
+		weight += 28
+	end
+
+	return weight
+end
+
+local function search_card_visual_weight(grp: SearchCard): number
+	local file_count = #grp.files
+	return math.min(file_count, SEARCH_ROW_CLAMP) * 28 + (file_count > SEARCH_ROW_CLAMP and 28 or 0)
+end
+
 local function sort_files(files: { FileEntry }, sort_by: string, sort_dir: string): { FileEntry }
 	local out = table.create(#files) :: { FileEntry }
 	for i = 1, #files do
@@ -1041,6 +1087,10 @@ local function sort_files(files: { FileEntry }, sort_by: string, sort_dir: strin
 			local c = compare_numbers(a.size or 0, b.size or 0, sort_dir)
 			if c ~= 0 then return c < 0 end
 			return compare_names(a.name, b.name, "asc") < 0
+		elseif sort_by == "card_size" then
+			local c = compare_names(a.name, b.name, "asc")
+			if c ~= 0 then return c < 0 end
+			return a.path < b.path
 		elseif sort_by == "modified" then
 			local c = compare_numbers(a.mtimeMs or 0, b.mtimeMs or 0, sort_dir)
 			if c ~= 0 then return c < 0 end
@@ -1067,7 +1117,8 @@ local function sort_collapsed_dirs(
 	cols: { CollapsedDir },
 	sort_by: string,
 	sort_dir: string,
-	manual_list: { string }?
+	manual_list: { string }?,
+	snapshot: Snapshot?
 ): { CollapsedDir }
 	local out = table.create(#cols) :: { CollapsedDir }
 	for i = 1, #cols do
@@ -1086,6 +1137,15 @@ local function sort_collapsed_dirs(
 			end
 		end
 		rank = map
+	end
+
+	local weights: { [CollapsedDir]: number }? = nil
+	if sort_by == "card_size" then
+		local wmap: { [CollapsedDir]: number } = {}
+		for _, col in ipairs(out) do
+			wmap[col] = card_visual_weight(snapshot, col.node)
+		end
+		weights = wmap
 	end
 
 	local function display_name(col: CollapsedDir): string
@@ -1118,6 +1178,14 @@ local function sort_collapsed_dirs(
 		elseif sort_by == "size" then
 			local c = compare_numbers(a.node.totalBytes or 0, b.node.totalBytes or 0, sort_dir)
 			if c ~= 0 then return c < 0 end
+			return compare_names(display_name(a), display_name(b), "asc") < 0
+		elseif sort_by == "card_size" then
+			local wa = if weights then weights[a] else card_visual_weight(snapshot, a.node)
+			local wb = if weights then weights[b] else card_visual_weight(snapshot, b.node)
+			local c = compare_numbers(wa, wb, sort_dir)
+			if c ~= 0 then return c < 0 end
+			local cf = compare_numbers(a.node.totalFiles, b.node.totalFiles, sort_dir)
+			if cf ~= 0 then return cf < 0 end
 			return compare_names(display_name(a), display_name(b), "asc") < 0
 		elseif sort_by == "modified" then
 			local c = compare_numbers(a.node.latestMtimeMs or 0, b.node.latestMtimeMs or 0, sort_dir)
@@ -1182,7 +1250,7 @@ local function browse_projection(state: any, snapshot: Snapshot, drill_path: str
 	if sort_by == "manual" and state.manual_orders then
 		manual_list = state.manual_orders[manual_order_key(state.root, resolved_path)]
 	end
-	local sorted_cols = sort_collapsed_dirs(child_cols, sort_by, sort_dir, manual_list)
+	local sorted_cols = sort_collapsed_dirs(child_cols, sort_by, sort_dir, manual_list, snapshot)
 
 	for _, col in ipairs(sorted_cols) do
 		local cnode = col.node
@@ -1310,6 +1378,12 @@ local function search_projection(
 		elseif sort_by == "size" then
 			local c = compare_numbers(a.total_bytes, b.total_bytes, sort_dir)
 			if c ~= 0 then return c < 0 end
+			return compare_names(a.dir, b.dir, "asc") < 0
+		elseif sort_by == "card_size" then
+			local c = compare_numbers(search_card_visual_weight(a), search_card_visual_weight(b), sort_dir)
+			if c ~= 0 then return c < 0 end
+			local cf = compare_numbers(#a.files, #b.files, sort_dir)
+			if cf ~= 0 then return cf < 0 end
 			return compare_names(a.dir, b.dir, "asc") < 0
 		elseif sort_by == "modified" then
 			local c = compare_numbers(a.latest_mtime, b.latest_mtime, sort_dir)
@@ -2480,7 +2554,7 @@ local function collect_sorted_sub_cols(state: any, snapshot: Snapshot, child_pat
 			sub_cols[#sub_cols + 1] = sub_col
 		end
 	end
-	return sort_collapsed_dirs(sub_cols, state.sort_by or DEFAULT_SORT_BY, state.sort_dir or DEFAULT_SORT_DIR, nil)
+	return sort_collapsed_dirs(sub_cols, state.sort_by or DEFAULT_SORT_BY, state.sort_dir or DEFAULT_SORT_DIR, nil, snapshot)
 end
 
 local function build_sub_block(state: any, snapshot: Snapshot, parent_node: DirNode, sub_col: CollapsedDir): Node
