@@ -65,7 +65,7 @@ Customize Bosquejo's surface and preview drawer live from the Command Palette. S
 | `F2` | Rename the selected file |
 | `d` | Open the two-step delete confirmation modal for the selected file |
 | `r` | Rescan the current root directory |
-| `Escape` | Close an open modal or narrow preview drawer, or clear the search or Git filter |
+| `Escape` | Close an open modal or narrow preview drawer, clear the search or Git filter, or drill up one directory level when none are active |
 
 To rename or delete a folder, right-click a folder card header or child module and choose **Rename…** or **Delete…** from its context menu.
 

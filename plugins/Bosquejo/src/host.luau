@@ -3371,6 +3371,7 @@ local block_def: BlockDef<any> = {
 			return true
 		elseif k.name == "backspace" and no_mod then
 			if state.drill_path ~= "" and not is_filtered_mode(state) then
+				cancel_pending_drawer(state)
 				set_drill_path(state, parent_dir(state.drill_path))
 				ensure_selection_for_view(state, cx, nil, true)
 				return true
@@ -3432,6 +3433,11 @@ local block_def: BlockDef<any> = {
 			elseif state.git_only then
 				state.git_only = false
 				state.preview_tab = default_preview_tab(state)
+				ensure_selection_for_view(state, cx, nil, true)
+				return true
+			elseif state.drill_path ~= "" then
+				cancel_pending_drawer(state)
+				set_drill_path(state, parent_dir(state.drill_path))
 				ensure_selection_for_view(state, cx, nil, true)
 				return true
 			end
