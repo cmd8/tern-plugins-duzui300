@@ -279,10 +279,15 @@
 		box-shadow: light-dark(0 1px 2px rgb(0 0 0 / 3%), none);
 		display: grid;
 		gap: 10px;
-		grid-template-columns: 18px minmax(0, 1fr) 22px;
+		grid-template-columns: 18px minmax(0, 1fr);
 		min-height: 44px;
 		padding: 11px 12px;
-		transition: border-color 90ms var(--ease), box-shadow 90ms var(--ease), background 90ms var(--ease);
+		transition: border-color 90ms var(--ease), box-shadow 90ms var(--ease);
+	}
+
+	.fb-card.fb-selected,
+	.fb-card.fb-inspected {
+		grid-template-columns: 18px minmax(0, 1fr) 22px;
 	}
 
 	.fb-card:hover {
@@ -390,14 +395,8 @@
 		align-self: start;
 		justify-self: end;
 		margin: -2px -2px 0 0;
-		opacity: 0;
-		transition: opacity 100ms var(--ease);
-	}
-
-	.fb-card:hover .fb-card-inspect,
-	.fb-card.fb-selected .fb-card-inspect,
-	.fb-card.fb-inspected .fb-card-inspect {
 		opacity: 0.75;
+		transition: opacity 90ms var(--ease);
 	}
 
 	.fb-card-inspect:hover {
@@ -421,7 +420,6 @@
 		font-variant-numeric: tabular-nums;
 		line-height: 1.25;
 		padding: 2px 6px;
-		transition: background 120ms var(--ease), border-color 120ms var(--ease), color 120ms var(--ease);
 	}
 
 	.fb-pill:hover {

@@ -8,6 +8,8 @@ local SYNC_INTERVAL_MS = 2500
 local DONE_MARKER = "<!-- flowboard:done -->"
 local LANE_CELLS = 34
 local MAX_UNDO = 60
+local MOTION_CARD_LIMIT = 40
+local DAY_CACHE_TTL_MS = 15000
 
 type Subtask = {
 	line_index: number,
@@ -15,11 +17,34 @@ type Subtask = {
 	done: boolean,
 }
 
+type DayContext = {
+	iso: string?,
+	year: number?,
+	time: number?,
+}
+
+type FilterQuery = {
+	empty: boolean,
+	tags: { string },
+	terms: { string },
+}
+
 type CardMeta = {
 	display: string,
+	spans: { Span }?,
+	has_rich_spans: boolean,
 	tags: { string },
+	tag_set: { [string]: boolean },
+	search_blob: string,
 	due: string?,
+	due_y: number?,
+	due_m: number?,
+	due_d: number?,
+	due_time: number?,
 	due_tone: string?,
+	cached_due_day: string?,
+	cached_due_done: boolean?,
+	cached_due_label: string?,
 	subtasks: { Subtask },
 	sub_done: number,
 	sub_total: number,
@@ -36,6 +61,15 @@ type Card = {
 	body: { string },
 	home: number?,
 	meta: CardMeta,
+	_ver: number,
+	_ck_ver: number,
+	_ck_lane: number,
+	_ck_sel: boolean,
+	_ck_insp: boolean,
+	_ck_motion: boolean,
+	_ck_lsig: string,
+	_ck_day: string,
+	_ck_node: Node?,
 }
 
 type Lane = {
@@ -101,6 +135,7 @@ type State = {
 	filter_undo: { { text: string, cursor: number } },
 	hide_done: boolean,
 	view: "board" | "list",
+	last_rendered_view: ("board" | "list")?,
 	folded: { [string]: boolean },
 	editing: Editing?,
 	focus: string?,
@@ -124,13 +159,70 @@ tern.on("unload", function()
 	end
 end)
 
-local function with(node: Node, props: { [string]: any }): Node
-	local merged: { [string]: any } = node.p or {}
-	for name, prop in props do
-		merged[name] = prop
+local function mk_span(t: string, s: string?): Span
+	if s and s ~= "" then
+		return { t = t, s = s }
 	end
-	node.p = merged
-	return node
+	return { t = t }
+end
+
+local function mk_link(t: string, href: string, s: string?): Span
+	if s and s ~= "" then
+		return { t = t, href = href, s = s }
+	end
+	return { t = t, href = href }
+end
+
+local function mk_node(k: string, p: { [string]: any }?, c: { Node }?): Node
+	return {
+		k = k,
+		p = p,
+		c = if c and #c > 0 then c else nil,
+	}
+end
+
+local function mk_el(tag: string, props: { [string]: any }?, children: { Node }?): Node
+	local p: { [string]: any } = props or {}
+	p.tag = tag
+	return {
+		k = "el",
+		p = p,
+		c = if children and #children > 0 then children else nil,
+	}
+end
+
+local function mk_col(children: { Node }): Node
+	return {
+		k = "col",
+		p = { gap = "sm" },
+		c = if #children > 0 then children else nil,
+	}
+end
+
+local function mk_text(spans: Spans): Node
+	return {
+		k = "text",
+		p = { spans = spans },
+	}
+end
+
+local function mk_badge(text: string, tone: string, extra: { [string]: any }?): Node
+	local p: { [string]: any } = extra or {}
+	p.text = text
+	p.tone = tone
+	return {
+		k = "badge",
+		p = p,
+	}
+end
+
+local function mk_button(text: string?, props: { [string]: any }?): Node
+	local p: { [string]: any } = props or {}
+	p.text = text or ""
+	return {
+		k = "button",
+		p = p,
+	}
 end
 
 local function trim(text: string): string
@@ -417,63 +509,48 @@ local function valid_iso_date(date_str: string): boolean
 	return day <= max_day
 end
 
-local function format_due_label(due: string, tone: string?): string
-	local y_s, m_s, d_s = due:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)$")
-	local year = tonumber(y_s)
-	local month = tonumber(m_s)
-	local day = tonumber(d_s)
-	if not (year and month and day and month >= 1 and month <= 12) then
-		return due
+local cached_day_ctx: DayContext? = nil
+local last_day_check_ms = -DAY_CACHE_TTL_MS
+
+local function get_day_context(): DayContext
+	local now_ms = tern.now()
+	if cached_day_ctx ~= nil and (now_ms - last_day_check_ms) <= DAY_CACHE_TTL_MS then
+		return cached_day_ctx
 	end
-	local today = today_iso()
-	local today_y: number?, today_m: number?, today_d: number? = nil, nil, nil
-	if today then
-		local ty_s, tm_s, td_s = today:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)$")
-		today_y = tonumber(ty_s)
-		today_m = tonumber(tm_s)
-		today_d = tonumber(td_s)
-	end
-	local short_date = SHORT_MONTHS[month] .. " " .. tostring(day)
-	if today_y ~= nil and year ~= today_y then
-		short_date = short_date .. ", " .. tostring(year)
-	end
-	local day_diff: number? = nil
-	if today_y and today_m and today_d then
-		local ok_due, t_due = pcall(os.time, { year = year, month = month, day = day, hour = 12 })
-		local ok_today, t_today = pcall(os.time, { year = today_y, month = today_m, day = today_d, hour = 12 })
-		if ok_due and ok_today and type(t_due) == "number" and type(t_today) == "number" then
-			day_diff = math.floor((t_due - t_today) / 86400 + 0.5)
+	last_day_check_ms = now_ms
+	local iso = today_iso()
+	local year: number? = nil
+	local t_today: number? = nil
+	if iso then
+		local ty_s, tm_s, td_s = iso:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)$")
+		local ty = tonumber(ty_s)
+		local tm = tonumber(tm_s)
+		local td = tonumber(td_s)
+		if ty and tm and td then
+			year = ty
+			local ok_today, t = pcall(os.time, { year = ty, month = tm, day = td, hour = 12 })
+			if ok_today and type(t) == "number" then
+				t_today = t
+			end
 		end
 	end
-	if day_diff == 0 then
-		return "Today"
-	elseif day_diff == 1 then
-		return "Tomorrow"
-	elseif day_diff == -1 then
-		return "Yesterday"
-	end
-	if tone == "error" then
-		return "Overdue · " .. short_date
-	end
-	return short_date
+	local ctx: DayContext = {
+		iso = iso,
+		year = year,
+		time = t_today,
+	}
+	cached_day_ctx = ctx
+	return ctx
 end
 
-local function strip_inline_code_and_urls(text: string): string
-	local cleaned = text:gsub("``.-``", " ")
-	cleaned = cleaned:gsub("`[^`]*`", " ")
-	cleaned = cleaned:gsub("%[([^%]]+)%]%([^%)]+%)", "%1")
-	cleaned = cleaned:gsub("https?://%S+", " ")
-	return cleaned
-end
-
-local function compute_due_tone(due: string?, done: boolean): string?
+local function due_tone_for(due: string?, done: boolean, day_ctx: DayContext): string?
 	if due == nil then
 		return nil
 	end
 	if done then
 		return "muted"
 	end
-	local today = today_iso()
+	local today = day_ctx.iso
 	if today == nil then
 		return "muted"
 	end
@@ -483,6 +560,58 @@ local function compute_due_tone(due: string?, done: boolean): string?
 		return "warning"
 	end
 	return "muted"
+end
+
+local function format_due_label_cached(meta: CardMeta, done: boolean, tone: string?, day_ctx: DayContext): string
+	local due = meta.due
+	if due == nil then
+		return ""
+	end
+	local day_key = day_ctx.iso or ""
+	if meta.cached_due_day == day_key and meta.cached_due_done == done and meta.cached_due_label ~= nil then
+		return meta.cached_due_label
+	end
+	local year = meta.due_y
+	local month = meta.due_m
+	local day = meta.due_d
+	if not (year and month and day and month >= 1 and month <= 12) then
+		meta.cached_due_day = day_key
+		meta.cached_due_done = done
+		meta.cached_due_label = due
+		return due
+	end
+	local short_date = SHORT_MONTHS[month] .. " " .. tostring(day)
+	if day_ctx.year ~= nil and year ~= day_ctx.year then
+		short_date = short_date .. ", " .. tostring(year)
+	end
+	local day_diff: number? = nil
+	if meta.due_time ~= nil and day_ctx.time ~= nil then
+		day_diff = math.floor((meta.due_time - day_ctx.time) / 86400 + 0.5)
+	end
+	local label: string
+	if day_diff == 0 then
+		label = "Today"
+	elseif day_diff == 1 then
+		label = "Tomorrow"
+	elseif day_diff == -1 then
+		label = "Yesterday"
+	elseif tone == "error" then
+		label = "Overdue · " .. short_date
+	else
+		label = short_date
+	end
+	meta.cached_due_day = day_key
+	meta.cached_due_done = done
+	meta.cached_due_label = label
+	return label
+end
+
+local function strip_inline_code_and_urls(text: string): string
+	local cleaned = text:gsub("``.-``", " ")
+	cleaned = cleaned:gsub("`[^`]*`", " ")
+	cleaned = cleaned:gsub("%[([^%]]+)%]%([^%)]+%)", "%1")
+	cleaned = cleaned:gsub("https?://%S+", " ")
+	return cleaned
 end
 
 local function dedent_notes(lines: { string }): string
@@ -581,7 +710,7 @@ end
 
 local function parse_inline_spans(text: string): { Span }
 	if text == "" then
-		return { ui.span("(empty)", "muted") }
+		return { mk_span("(empty)", "muted") }
 	end
 	local spans: { Span } = {}
 	local pos = 1
@@ -614,25 +743,25 @@ local function parse_inline_spans(text: string): { Span }
 		end
 
 		if not (kind and best_s and best_e) then
-			table.insert(spans, ui.span(text:sub(pos)))
+			table.insert(spans, mk_span(text:sub(pos)))
 			break
 		end
 		if best_s > pos then
-			table.insert(spans, ui.span(text:sub(pos, best_s - 1)))
+			table.insert(spans, mk_span(text:sub(pos, best_s - 1)))
 		end
 		if kind == "code2" and c2_body then
-			table.insert(spans, ui.span(trim(c2_body), "code"))
+			table.insert(spans, mk_span(trim(c2_body), "code"))
 		elseif kind == "code1" and c1_body then
-			table.insert(spans, ui.span(c1_body, "code"))
+			table.insert(spans, mk_span(c1_body, "code"))
 		elseif kind == "bold" and b_body then
-			table.insert(spans, ui.span(b_body, "strong"))
+			table.insert(spans, mk_span(b_body, "strong"))
 		elseif kind == "link" and l_label and l_url then
-			table.insert(spans, ui.link(l_label, l_url))
+			table.insert(spans, mk_link(l_label, l_url))
 		end
 		pos = best_e + 1
 	end
 	if #spans == 0 then
-		return { ui.span(text) }
+		return { mk_span(text) }
 	end
 	return spans
 end
@@ -666,7 +795,36 @@ local function analyze_card(text: string, done: boolean, body: { string }): Card
 		end
 	end
 
+	local due_y: number? = nil
+	local due_m: number? = nil
+	local due_d: number? = nil
+	local due_time: number? = nil
+	if due ~= nil then
+		local y_s, m_s, d_s = due:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)$")
+		due_y = tonumber(y_s)
+		due_m = tonumber(m_s)
+		due_d = tonumber(d_s)
+		if due_y and due_m and due_d then
+			local ok_due, t_due = pcall(os.time, { year = due_y, month = due_m, day = due_d, hour = 12 })
+			if ok_due and type(t_due) == "number" then
+				due_time = t_due
+			end
+		end
+	end
+
 	local display = strip_meta_from_display(text)
+	local spans: { Span }? = nil
+	local has_rich_spans = false
+	if display == "" then
+		spans = { mk_span("(empty)", "muted") }
+		has_rich_spans = true
+	else
+		local parsed_spans = parse_inline_spans(display)
+		if #parsed_spans > 1 or (#parsed_spans == 1 and (parsed_spans[1].s ~= nil or parsed_spans[1].href ~= nil)) then
+			spans = parsed_spans
+			has_rich_spans = true
+		end
+	end
 
 	local subtasks: { Subtask } = {}
 	local sub_done = 0
@@ -710,11 +868,26 @@ local function analyze_card(text: string, done: boolean, body: { string }): Card
 		note_lines = {}
 	end
 
+	local search_blob = if #body > 0
+		then (text .. "\n" .. table.concat(body, "\n")):lower()
+		else text:lower()
+
 	return {
 		display = display,
+		spans = spans,
+		has_rich_spans = has_rich_spans,
 		tags = tags,
+		tag_set = seen_tags,
+		search_blob = search_blob,
 		due = due,
-		due_tone = compute_due_tone(due, done),
+		due_y = due_y,
+		due_m = due_m,
+		due_d = due_d,
+		due_time = due_time,
+		due_tone = due_tone_for(due, done, get_day_context()),
+		cached_due_day = nil,
+		cached_due_done = nil,
+		cached_due_label = nil,
 		subtasks = subtasks,
 		sub_done = sub_done,
 		sub_total = #subtasks,
@@ -725,6 +898,7 @@ end
 
 local function refresh_card_meta(card: Card)
 	card.meta = analyze_card(card.text, card.done, card.body)
+	card._ver += 1
 end
 
 local function make_card(text: string, done: boolean, bullet: string?, raw: string?, body: { string }?): Card
@@ -738,6 +912,15 @@ local function make_card(text: string, done: boolean, bullet: string?, raw: stri
 		body = card_body,
 		home = nil,
 		meta = analyze_card(text, done, card_body),
+		_ver = 1,
+		_ck_ver = 0,
+		_ck_lane = 0,
+		_ck_sel = false,
+		_ck_insp = false,
+		_ck_motion = false,
+		_ck_lsig = "",
+		_ck_day = "",
+		_ck_node = nil,
 	}
 end
 
@@ -862,7 +1045,9 @@ local function parse(text: string): Doc
 
 	for _, parsed_lane in ipairs(doc.lanes) do
 		for _, card in ipairs(parsed_lane.cards) do
-			refresh_card_meta(card)
+			if #card.body > 0 then
+				refresh_card_meta(card)
+			end
 		end
 	end
 	return doc
@@ -1052,7 +1237,8 @@ local function find_lane_by_id(state: State, lane_id: number): (number?, Lane?)
 	return nil, nil
 end
 
-local function counts(lanes: { Lane }): (number, number, number, number)
+local function counts(lanes: { Lane }, day_ctx: DayContext?): (number, number, number, number)
+	local ctx = day_ctx or get_day_context()
 	local open, done, overdue, due_today = 0, 0, 0, 0
 	for _, lane in ipairs(lanes) do
 		for _, card in ipairs(lane.cards) do
@@ -1060,9 +1246,10 @@ local function counts(lanes: { Lane }): (number, number, number, number)
 				done += 1
 			else
 				open += 1
-				if card.meta.due_tone == "error" then
+				local tone = due_tone_for(card.meta.due, false, ctx)
+				if tone == "error" then
 					overdue += 1
-				elseif card.meta.due_tone == "warning" then
+				elseif tone == "warning" then
 					due_today += 1
 				end
 			end
@@ -1078,47 +1265,62 @@ local function next_summary_seq(): number
 end
 
 local function publish_summary(state: State)
-	local open, done, overdue, due_today = counts(state.lanes)
+	local day_ctx = get_day_context()
+	local open, done, overdue, due_today = counts(state.lanes, day_ctx)
 	local lanes_info: { any } = {}
-	local candidates: { { rank: number, card: Card, lane: string } } = {}
+	local top: { { rank: number, card: Card, lane: string, due_tone: string? } } = {}
+	local TOP_LIMIT = 8
 	local order = 0
 	for _, lane in ipairs(state.lanes) do
-		table.insert(lanes_info, {
+		lanes_info[#lanes_info + 1] = {
 			title = lane.title,
 			done = lane.done,
 			count = #lane.cards,
-		})
+		}
 		for _, card in ipairs(lane.cards) do
 			if not card.done then
 				order += 1
+				local tone = due_tone_for(card.meta.due, false, day_ctx)
 				local rank = order
-				if card.meta.due_tone == "error" then
+				if tone == "error" then
 					rank -= 100000
-				elseif card.meta.due_tone == "warning" then
+				elseif tone == "warning" then
 					rank -= 50000
 				elseif card.meta.due ~= nil then
 					rank -= 10000
 				end
-				table.insert(candidates, { rank = rank, card = card, lane = lane.title })
+				local n = #top
+				if n < TOP_LIMIT or rank < top[n].rank then
+					local pos = n + 1
+					while pos > 1 and rank < top[pos - 1].rank do
+						pos -= 1
+					end
+					table.insert(top, pos, {
+						rank = rank,
+						card = card,
+						lane = lane.title,
+						due_tone = tone,
+					})
+					if #top > TOP_LIMIT then
+						top[TOP_LIMIT + 1] = nil
+					end
+				end
 			end
 		end
 	end
-	table.sort(candidates, function(a, b)
-		return a.rank < b.rank
-	end)
 	local top_cards: { any } = {}
-	for i = 1, math.min(8, #candidates) do
-		local entry = candidates[i]
+	for i = 1, #top do
+		local entry = top[i]
 		local c = entry.card
-		table.insert(top_cards, {
+		top_cards[i] = {
 			id = c.id,
 			lane = entry.lane,
 			text = c.meta.display,
 			raw_text = c.text,
 			due = c.meta.due,
-			due_tone = c.meta.due_tone,
+			due_tone = entry.due_tone,
 			tags = tern.json.array(c.meta.tags),
-		})
+		}
 	end
 	local ok_time, now = pcall(os.time)
 	pcall(tern.kv.set, "board_summary", {
@@ -1401,91 +1603,123 @@ local function unified_diff(old_text: string, new_text: string, filename: string
 	return table.concat(out, "\n")
 end
 
-local function card_matches(state: State, card: Card): boolean
-	if state.hide_done and card.done then
-		return false
-	end
-	local query = trim(state.filter):lower()
+local function parse_filter(raw: string): FilterQuery
+	local query = trim(raw):lower()
 	if query == "" then
-		return true
+		return { empty = true, tags = {}, terms = {} }
 	end
+	local tags: { string } = {}
+	local terms: { string } = {}
 	for token in query:gmatch("%S+") do
 		if token:sub(1, 1) == "#" and #token > 1 then
-			local target_tag = token:sub(2)
-			local matched_tag = false
-			for _, tag in ipairs(card.meta.tags) do
-				if tag:lower() == target_tag then
-					matched_tag = true
-					break
-				end
-			end
-			if not matched_tag then
-				return false
-			end
+			tags[#tags + 1] = token:sub(2)
 		else
-			local matched_text = card.text:lower():find(token, 1, true) ~= nil
-			if not matched_text then
-				for _, body_line in ipairs(card.body) do
-					if body_line:lower():find(token, 1, true) ~= nil then
-						matched_text = true
-						break
-					end
-				end
-			end
-			if not matched_text then
-				return false
-			end
+			terms[#terms + 1] = token
+		end
+	end
+	return {
+		empty = false,
+		tags = tags,
+		terms = terms,
+	}
+end
+
+local function card_matches_query(hide_done: boolean, query: FilterQuery, card: Card): boolean
+	if hide_done and card.done then
+		return false
+	end
+	if query.empty then
+		return true
+	end
+	local tag_set = card.meta.tag_set
+	for _, target_tag in ipairs(query.tags) do
+		if not tag_set[target_tag] then
+			return false
+		end
+	end
+	local blob = card.meta.search_blob
+	for _, term in ipairs(query.terms) do
+		if blob:find(term, 1, true) == nil then
+			return false
 		end
 	end
 	return true
 end
 
 local function visible_cards(state: State, lane: Lane): { number }
+	local query = parse_filter(state.filter)
 	local list: { number } = {}
 	for i, card in ipairs(lane.cards) do
-		if card_matches(state, card) then
-			table.insert(list, i)
+		if card_matches_query(state.hide_done, query, card) then
+			list[#list + 1] = i
 		end
 	end
 	return list
 end
 
-local function lane_is_visible(state: State, lane_index: number, lane: Lane): boolean
-	if trim(state.filter) == "" then
+local function compute_visibility(state: State): ({ [number]: { number } }, boolean, number, number)
+	local query = parse_filter(state.filter)
+	local has_filter = not query.empty
+	local visible_by_lane: { [number]: { number } } = {}
+	local total_cards = 0
+	local total_visible_cards = 0
+	for lane_index, lane in ipairs(state.lanes) do
+		total_cards += #lane.cards
+		local vis: { number } = {}
+		for card_index, card in ipairs(lane.cards) do
+			if card_matches_query(state.hide_done, query, card) then
+				vis[#vis + 1] = card_index
+			end
+		end
+		visible_by_lane[lane_index] = vis
+		total_visible_cards += #vis
+	end
+	return visible_by_lane, has_filter, total_cards, total_visible_cards
+end
+
+local function lane_is_visible_with(state: State, lane_index: number, has_filter: boolean, vis_cards: { number }): boolean
+	if not has_filter then
 		return true
 	end
 	if state.editing and state.editing.lane == lane_index then
 		return true
 	end
-	return #visible_cards(state, lane) > 0
+	return #vis_cards > 0
 end
 
-local function estimated(lane: Lane, state: State): number
+local function estimated_with(lane: Lane, vis_cards: { number }, state: State): number
 	if state.folded[tostring(lane.id)] == true then
 		return 4.5
 	end
 	local height = 4.5 + 2.75 + 1
-	for _, card in ipairs(lane.cards) do
-		if card_matches(state, card) then
-			local chars = utf8.len(card.meta.display) or #card.meta.display
-			local lines = math.max(1, math.ceil(chars / 32))
-			local meta_row = if (#card.meta.tags > 0 or card.meta.due ~= nil or card.meta.sub_total > 0 or #card.meta.note_lines > 0)
-				then 1.7
-				else 0
-			height += 4.25 + (lines - 1) * 2.3 + meta_row + 0.5
-		end
+	for _, card_index in ipairs(vis_cards) do
+		local card = lane.cards[card_index]
+		local chars = utf8.len(card.meta.display) or #card.meta.display
+		local lines = math.max(1, math.ceil(chars / 32))
+		local meta_row = if (#card.meta.tags > 0 or card.meta.due ~= nil or card.meta.sub_total > 0 or #card.meta.note_lines > 0)
+			then 1.7
+			else 0
+		height += 4.25 + (lines - 1) * 2.3 + meta_row + 0.5
 	end
 	return height
 end
 
-local function packed_columns(state: State, lanes: { Lane }, cols: number): { { Lane } }
+local function packed_columns(
+	state: State,
+	lanes: { Lane },
+	lane_index_by_id: { [number]: number },
+	visible_by_lane: { [number]: { number } },
+	cols: number
+): { { Lane } }
 	local count = math.max(1, math.min(#lanes, math.floor(math.max(LANE_CELLS, cols) / LANE_CELLS)))
 	if count <= 1 or #lanes == 0 then
 		return { lanes }
 	end
 	local prefix: { number } = { 0 }
 	for index, lane in ipairs(lanes) do
-		prefix[index + 1] = prefix[index] + estimated(lane, state)
+		local lane_index = lane_index_by_id[lane.id]
+		local vis_cards = if lane_index then visible_by_lane[lane_index] else {}
+		prefix[index + 1] = prefix[index] + estimated_with(lane, vis_cards, state)
 	end
 	local dp: { { number } } = {}
 	local cut: { { number } } = {}
@@ -1527,17 +1761,23 @@ local function packed_columns(state: State, lanes: { Lane }, cols: number): { { 
 	return groups
 end
 
-local function packed_visible_columns(state: State): { { Lane } }
+local function packed_visible_columns(
+	state: State,
+	visible_by_lane: { [number]: { number } },
+	has_filter: boolean
+): ({ { Lane } }, { [number]: number })
 	local vis: { Lane } = {}
+	local lane_index_by_id: { [number]: number } = {}
 	for lane_index, lane in ipairs(state.lanes) do
-		if lane_is_visible(state, lane_index, lane) then
-			table.insert(vis, lane)
+		lane_index_by_id[lane.id] = lane_index
+		if lane_is_visible_with(state, lane_index, has_filter, visible_by_lane[lane_index]) then
+			vis[#vis + 1] = lane
 		end
 	end
 	if #vis == 0 then
-		return {}
+		return {}, lane_index_by_id
 	end
-	return packed_columns(state, vis, state.cols)
+	return packed_columns(state, vis, lane_index_by_id, visible_by_lane, state.cols), lane_index_by_id
 end
 
 local function done_lane(state: State): number
@@ -1573,7 +1813,10 @@ local function push_undo(state: State, text: string)
 end
 
 local function remember(state: State)
-	push_undo(state, serialize(state))
+	local snapshot = if state.clean_text ~= "" and not state.conflict and state.error == nil
+		then state.clean_text
+		else serialize(state)
+	push_undo(state, snapshot)
 end
 
 local function restore_text(state: State, text: string)
@@ -2172,12 +2415,12 @@ local function card_menu(state: State, lane_index: number, card: Card): { any }
 	return items
 end
 
-local function card_meta_row(card: Card): Node?
+local function card_meta_row(card: Card, day_ctx: DayContext): Node?
 	local meta = card.meta
 	local pills: { Node } = {}
 	if meta.sub_total > 0 then
 		local sub_class = "fb-pill fb-sub" .. (if meta.sub_done == meta.sub_total then " fb-sub-done" else "")
-		pills[#pills + 1] = ui.el("span", {
+		pills[#pills + 1] = mk_el("span", {
 			key = "sub",
 			class = sub_class,
 			text = tostring(meta.sub_done) .. "/" .. tostring(meta.sub_total),
@@ -2186,20 +2429,21 @@ local function card_meta_row(card: Card): Node?
 		})
 	end
 	if meta.due then
-		local tone_cls = if meta.due_tone == "error"
+		local tone = due_tone_for(meta.due, card.done, day_ctx)
+		local tone_cls = if tone == "error"
 			then " fb-due-error"
-			elseif meta.due_tone == "warning" then " fb-due-warning"
+			elseif tone == "warning" then " fb-due-warning"
 			else " fb-due-muted"
-		pills[#pills + 1] = ui.el("span", {
+		pills[#pills + 1] = mk_el("span", {
 			key = "due",
 			class = "fb-pill fb-due" .. tone_cls,
-			text = format_due_label(meta.due, meta.due_tone),
+			text = format_due_label_cached(meta, card.done, tone, day_ctx),
 			title = "Due " .. meta.due,
 			actions = { click = "inspect_card=" .. card.id },
 		})
 	end
 	if #meta.note_lines > 0 then
-		pills[#pills + 1] = ui.el("span", {
+		pills[#pills + 1] = mk_el("span", {
 			key = "note",
 			class = "fb-pill fb-note",
 			text = "Notes",
@@ -2208,7 +2452,7 @@ local function card_meta_row(card: Card): Node?
 		})
 	end
 	for i, tag in ipairs(meta.tags) do
-		pills[#pills + 1] = ui.el("span", {
+		pills[#pills + 1] = mk_el("span", {
 			key = "tag-" .. i,
 			class = "fb-pill fb-tag",
 			text = "#" .. tag,
@@ -2219,46 +2463,65 @@ local function card_meta_row(card: Card): Node?
 	if #pills == 0 then
 		return nil
 	end
-	return ui.el("div", { key = "meta", class = "fb-card-meta" }, pills)
+	return mk_el("div", { key = "meta", class = "fb-card-meta" }, pills)
 end
 
-local function card_row(state: State, lane_index: number, card_index: number, card: Card): Node
+local function card_row(
+	state: State,
+	lane_index: number,
+	card_index: number,
+	card: Card,
+	use_motion: boolean,
+	lanes_sig: string,
+	day_ctx: DayContext
+): Node
 	local selected = state.selected
 	local is_selected = selected ~= nil and selected.lane == lane_index and selected.card == card_index
 	local is_inspected = inspected_card_id(state) == card.id
+	local day_key = day_ctx.iso or ""
+	if
+		card._ck_node ~= nil
+		and card._ck_ver == card._ver
+		and card._ck_lane == lane_index
+		and card._ck_sel == is_selected
+		and card._ck_insp == is_inspected
+		and card._ck_motion == use_motion
+		and card._ck_lsig == lanes_sig
+		and card._ck_day == day_key
+	then
+		return card._ck_node
+	end
 	local id = card.id
 	local display = if card.meta.display ~= "" then card.meta.display else "(empty)"
-	local text_children: { Node } = {
-		ui.el("div", {
+	local title_node: Node
+	if card.meta.has_rich_spans and card.meta.spans then
+		title_node = mk_el("div", {
 			key = "title",
 			class = "fb-card-title",
 		}, {
-			ui.text(parse_inline_spans(card.meta.display)),
-		}),
-	}
-	local meta_row = card_meta_row(card)
-	if meta_row then
-		text_children[#text_children + 1] = meta_row
+			mk_text(card.meta.spans),
+		})
+	else
+		title_node = mk_el("div", {
+			key = "title",
+			class = "fb-card-title",
+			text = display,
+		})
 	end
-	return ui.el("div", {
-		key = "card-" .. id,
-		motionKey = "card-" .. id,
-		drop = "drop_card",
-		class = "fb-card"
-			.. (if card.done then " fb-done" else "")
-			.. (if is_selected then " fb-selected" else "")
-			.. (if is_inspected then " fb-inspected" else ""),
-		role = "flowboard.card",
-		actions = { menu = card_menu(state, lane_index, card) },
-	}, {
-		ui.el("input", {
+	local text_children: { Node } = { title_node }
+	local meta_row = card_meta_row(card, day_ctx)
+	if meta_row then
+		text_children[2] = meta_row
+	end
+	local card_children: { Node } = {
+		mk_el("input", {
 			key = "check",
 			type = "checkbox",
 			name = "toggle:" .. id,
 			checked = card.done,
 			aria = (if card.done then "Mark incomplete: " else "Mark complete: ") .. display,
 		}),
-		ui.el("div", {
+		mk_el("div", {
 			key = "body",
 			class = "fb-card-text",
 			actions = {
@@ -2266,17 +2529,40 @@ local function card_row(state: State, lane_index: number, card_index: number, ca
 				dblclick = "edit_card:" .. id,
 			},
 		}, text_children),
-		ui.el("div", { key = "inspect-wrap", class = "fb-card-inspect" }, {
-			with(ui.button("", {
+	}
+	if is_selected or is_inspected then
+		card_children[3] = mk_el("div", { key = "inspect-wrap", class = "fb-card-inspect" }, {
+			mk_button("", {
 				key = "inspect",
 				icon = "eye",
 				size = "sm",
 				variant = "quiet",
 				title = "Inspect card (i)",
 				aria = "Inspect " .. display,
-			}), { actions = { click = "inspect_card=" .. id } }),
-		}),
-	})
+				actions = { click = "inspect_card=" .. id },
+			}),
+		})
+	end
+	local node = mk_el("div", {
+		key = "card-" .. id,
+		motionKey = if use_motion then ("card-" .. id) else nil,
+		drop = "drop_card",
+		class = "fb-card"
+			.. (if card.done then " fb-done" else "")
+			.. (if is_selected then " fb-selected" else "")
+			.. (if is_inspected then " fb-inspected" else ""),
+		role = "flowboard.card",
+		actions = { menu = card_menu(state, lane_index, card) },
+	}, card_children)
+	card._ck_ver = card._ver
+	card._ck_lane = lane_index
+	card._ck_sel = is_selected
+	card._ck_insp = is_inspected
+	card._ck_motion = use_motion
+	card._ck_lsig = lanes_sig
+	card._ck_day = day_key
+	card._ck_node = node
+	return node
 end
 
 local function lane_menu(state: State, lane_index: number): { any }
@@ -2331,8 +2617,17 @@ local function board_menu(state: State): { any }
 	return items
 end
 
-local function lane_view(state: State, lane_index: number, lane: Lane): Node?
-	if not lane_is_visible(state, lane_index, lane) then
+local function lane_view(
+	state: State,
+	lane_index: number,
+	lane: Lane,
+	vis_cards: { number },
+	has_filter: boolean,
+	use_motion: boolean,
+	lanes_sig: string,
+	day_ctx: DayContext
+): Node?
+	if not lane_is_visible_with(state, lane_index, has_filter, vis_cards) then
 		return nil
 	end
 
@@ -2340,18 +2635,19 @@ local function lane_view(state: State, lane_index: number, lane: Lane): Node?
 	local is_folded = state.folded[tostring(lane.id)] == true
 	local head: { Node } = {}
 	if state.view == "list" or is_folded then
-		head[#head + 1] = with(ui.button("", {
+		head[#head + 1] = mk_button("", {
 			key = "fold",
 			icon = if is_folded then "chev-r" else "chev",
 			size = "sm",
 			variant = "quiet",
 			title = if is_folded then "Expand lane" else "Fold lane",
 			aria = if is_folded then ("Expand " .. lane.title) else ("Fold " .. lane.title),
-		}), { actions = { click = "fold:" .. lane.id } })
+			actions = { click = "fold:" .. lane.id },
+		})
 	end
 	if editing_lane and state.editing then
-		head[#head + 1] = ui.el("div", { key = "editor", class = "fb-lane-title" }, {
-			ui.node("input", {
+		head[#head + 1] = mk_el("div", { key = "editor", class = "fb-lane-title" }, {
+			mk_node("input", {
 				key = "lane-editor",
 				text = state.editing.text,
 				cursor = state.editing.cursor,
@@ -2360,30 +2656,31 @@ local function lane_view(state: State, lane_index: number, lane: Lane): Node?
 			}),
 		})
 	else
-		head[#head + 1] = ui.el("div", {
+		head[#head + 1] = mk_el("div", {
 			key = "title",
 			class = "fb-lane-title",
 			actions = { dblclick = "rename_lane:" .. lane.id },
 		}, {
-			ui.text({ ui.span(lane.title, "strong") }),
+			mk_text({ mk_span(lane.title, "strong") }),
 		})
 	end
-	local shown_count = #visible_cards(state, lane)
-	local count_label = if (trim(state.filter) ~= "" or state.hide_done) and shown_count ~= #lane.cards
+	local shown_count = #vis_cards
+	local count_label = if (has_filter or state.hide_done) and shown_count ~= #lane.cards
 		then tostring(shown_count) .. "/" .. tostring(#lane.cards)
 		else tostring(#lane.cards)
-	head[#head + 1] = ui.el("span", { key = "count", class = "fb-lane-count" }, {
-		ui.text({ ui.span(count_label, "muted") }),
+	head[#head + 1] = mk_el("span", { key = "count", class = "fb-lane-count" }, {
+		mk_text({ mk_span(count_label, "muted") }),
 	})
-	head[#head + 1] = ui.node("row", { key = "spacer", grow = 1 })
-	head[#head + 1] = with(ui.button("", {
+	head[#head + 1] = mk_node("row", { key = "spacer", grow = 1 })
+	head[#head + 1] = mk_button("", {
 		key = "top-add",
 		icon = "plus",
 		size = "sm",
 		variant = "quiet",
 		title = "New card at the top",
-	}), { actions = { click = "new_card_top:" .. lane.id } })
-	head[#head + 1] = ui.node("menu", {
+		actions = { click = "new_card_top:" .. lane.id },
+	})
+	head[#head + 1] = mk_node("menu", {
 		key = "lane-menu",
 		icon = "more",
 		size = "sm",
@@ -2395,48 +2692,61 @@ local function lane_view(state: State, lane_index: number, lane: Lane): Node?
 
 	local cards_nodes: { Node } = {}
 	local editing_card = state.editing ~= nil and state.editing.kind == "card" and state.editing.lane == lane_index
-	local editing_existing = editing_card and state.editing and state.editing.card ~= nil
-	local new_at = if editing_card and state.editing and state.editing.card == nil
-		then (state.editing.at or (#lane.cards + 1))
-		else nil
-	local function editor_node(): Node
-		return ui.el("div", { key = "editor", class = "fb-editor" }, {
-			ui.node("input", {
-				key = "card-editor",
-				text = state.editing and state.editing.text or "",
-				cursor = state.editing and state.editing.cursor or 0,
-				placeholder = "Card title (#tag, due:YYYY-MM-DD)",
-				aria = "Card title",
-			}),
-		})
-	end
-	local editor_added = false
-	local function add_editor()
-		if not editor_added then
-			cards_nodes[#cards_nodes + 1] = editor_node()
-			editor_added = true
+	if not editing_card then
+		for _, card_index in ipairs(vis_cards) do
+			cards_nodes[#cards_nodes + 1] =
+				card_row(state, lane_index, card_index, lane.cards[card_index], use_motion, lanes_sig, day_ctx)
 		end
-	end
-	if new_at == 1 then
-		add_editor()
-	end
-	for card_index, card in ipairs(lane.cards) do
-		local is_editing = editing_existing and state.editing and state.editing.card == card_index
-		if is_editing then
-			cards_nodes[#cards_nodes + 1] = editor_node()
-		elseif card_matches(state, card) then
-			cards_nodes[#cards_nodes + 1] = card_row(state, lane_index, card_index, card)
+	else
+		local editing_existing = state.editing ~= nil and state.editing.card ~= nil
+		local new_at = if state.editing ~= nil and state.editing.card == nil
+			then (state.editing.at or (#lane.cards + 1))
+			else nil
+		local function editor_node(): Node
+			return mk_el("div", { key = "editor", class = "fb-editor" }, {
+				mk_node("input", {
+					key = "card-editor",
+					text = state.editing and state.editing.text or "",
+					cursor = state.editing and state.editing.cursor or 0,
+					placeholder = "Card title (#tag, due:YYYY-MM-DD)",
+					aria = "Card title",
+				}),
+			})
 		end
-		if new_at == card_index + 1 then
+		local editor_added = false
+		local function add_editor()
+			if not editor_added then
+				cards_nodes[#cards_nodes + 1] = editor_node()
+				editor_added = true
+			end
+		end
+		local vis_pos = 1
+		local vis_len = #vis_cards
+		if new_at == 1 then
+			add_editor()
+		end
+		for card_index, card in ipairs(lane.cards) do
+			local is_vis = vis_pos <= vis_len and vis_cards[vis_pos] == card_index
+			if is_vis then
+				vis_pos += 1
+			end
+			local is_editing = editing_existing and state.editing ~= nil and state.editing.card == card_index
+			if is_editing then
+				cards_nodes[#cards_nodes + 1] = editor_node()
+			elseif is_vis then
+				cards_nodes[#cards_nodes + 1] = card_row(state, lane_index, card_index, card, use_motion, lanes_sig, day_ctx)
+			end
+			if new_at == card_index + 1 then
+				add_editor()
+			end
+		end
+		if new_at ~= nil and new_at > #lane.cards then
 			add_editor()
 		end
 	end
-	if new_at ~= nil and new_at > #lane.cards then
-		add_editor()
-	end
 
 	local body: { Node } = {
-		ui.el("div", {
+		mk_el("div", {
 			key = "cards",
 			class = "fb-card-list",
 			drag = if editing_card then nil else "reorder_card",
@@ -2444,26 +2754,27 @@ local function lane_view(state: State, lane_index: number, lane: Lane): Node?
 		}, cards_nodes),
 	}
 	if #cards_nodes == 0 then
-		body[#body + 1] = ui.el("div", { key = "empty", class = "fb-lane-empty", text = "No cards" })
+		body[#body + 1] = mk_el("div", { key = "empty", class = "fb-lane-empty", text = "No cards" })
 	end
-	body[#body + 1] = ui.el("div", { key = "add-wrap", class = "fb-lane-add-card" }, {
-		with(ui.button("Add card", {
+	body[#body + 1] = mk_el("div", { key = "add-wrap", class = "fb-lane-add-card" }, {
+		mk_button("Add card", {
 			key = "add-card",
 			icon = "plus",
 			size = "sm",
 			variant = "quiet",
-		}), { actions = { click = "add_card:" .. lane.id } }),
+			actions = { click = "add_card:" .. lane.id },
+		}),
 	})
 
-	return ui.el("div", {
+	return mk_el("div", {
 		key = "lane-" .. lane.id,
-		motionKey = "lane-" .. lane.id,
+		motionKey = if use_motion then ("lane-" .. lane.id) else nil,
 		drop = "drop_card",
 		class = "fb-lane" .. (if is_folded then " fb-folded" else ""),
 		role = "flowboard.lane",
 	}, {
-		ui.el("div", { key = "head", class = "fb-lane-head" }, head),
-		ui.el("div", { key = "body", class = "fb-lane-body" }, body),
+		mk_el("div", { key = "head", class = "fb-lane-head" }, head),
+		mk_el("div", { key = "body", class = "fb-lane-body" }, body),
 	})
 end
 
@@ -2472,7 +2783,8 @@ editor_id = function(state: State, kind: string, lane_index: number): string
 	local lane_key = if lane then "lane-" .. lane.id else "lane-" .. lane_index
 	local lane_path = lane_key
 	if state.view == "board" and lane then
-		local groups = packed_visible_columns(state)
+		local visible_by_lane, has_filter = compute_visibility(state)
+		local groups = packed_visible_columns(state, visible_by_lane, has_filter)
 		local found = false
 		for _, group in ipairs(groups) do
 			for _, candidate in ipairs(group) do
@@ -2496,26 +2808,26 @@ end
 
 local FILTER_NODE_ID = "main.root.toolbar.filter-wrap.filter"
 
-local function toolbar(state: State): Node
-	local open, done, overdue = counts(state.lanes)
+local function toolbar(state: State, day_ctx: DayContext): Node
+	local open, done, overdue = counts(state.lanes, day_ctx)
 	local display_path = clean_display_path(state.path)
-	local title = ui.el("div", { key = "title", class = "fb-title" }, {
-		ui.text({ ui.span(basename(display_path), "strong") }),
-		ui.el("span", { key = "dir", class = "fb-path" }, {
-			ui.text({ ui.span(dirname(display_path), "muted") }),
+	local title = mk_el("div", { key = "title", class = "fb-title" }, {
+		mk_text({ mk_span(basename(display_path), "strong") }),
+		mk_el("span", { key = "dir", class = "fb-path" }, {
+			mk_text({ mk_span(dirname(display_path), "muted") }),
 		}),
 	})
 	local count_spans: { Span } = {
-		ui.span(tostring(open) .. " open · " .. tostring(done) .. " done", "muted"),
+		mk_span(tostring(open) .. " open · " .. tostring(done) .. " done", "muted"),
 	}
 	if overdue > 0 then
-		table.insert(count_spans, ui.span(" · " .. tostring(overdue) .. " overdue", "error"))
+		count_spans[2] = mk_span(" · " .. tostring(overdue) .. " overdue", "error")
 	end
-	local count = ui.el("span", { key = "count", class = "fb-count" }, {
-		ui.text(count_spans),
+	local count = mk_el("span", { key = "count", class = "fb-count" }, {
+		mk_text(count_spans),
 	})
-	local filter = ui.el("div", { key = "filter-wrap", class = "fb-filter" }, {
-		ui.node("input", {
+	local filter = mk_el("div", { key = "filter-wrap", class = "fb-filter" }, {
+		mk_node("input", {
 			key = "filter",
 			text = state.filter,
 			cursor = state.filter_cursor,
@@ -2526,14 +2838,15 @@ local function toolbar(state: State): Node
 			clear = true,
 		}),
 	})
-	local hide = with(ui.button("", {
+	local hide = mk_button("", {
 		key = "hide",
 		icon = if state.hide_done then "eye-off" else "eye",
 		on = state.hide_done,
 		title = "Hide done cards  Shift+X",
 		aria = if state.hide_done then "Show done cards" else "Hide done cards",
-	}), { actions = { click = "hide_done" } })
-	local tabs = ui.node("tabs", {
+		actions = { click = "hide_done" },
+	})
+	local tabs = mk_node("tabs", {
 		key = "view",
 		variant = "segmented",
 		active = state.view,
@@ -2542,14 +2855,15 @@ local function toolbar(state: State): Node
 			{ id = "list", label = "List" },
 		},
 	})
-	local help_btn = with(ui.button("?", {
+	local help_btn = mk_button("?", {
 		key = "help",
 		size = "sm",
 		variant = "quiet",
 		title = "Keyboard shortcuts (?)",
 		aria = "Keyboard shortcuts",
-	}), { actions = { click = "show_shortcuts" } })
-	local menu = ui.node("menu", {
+		actions = { click = "show_shortcuts" },
+	})
+	local menu = mk_node("menu", {
 		key = "board-menu",
 		icon = "more",
 		title = "Board menu",
@@ -2557,9 +2871,9 @@ local function toolbar(state: State): Node
 		align = "end",
 		items = board_menu(state),
 	})
-	return ui.el("div", { key = "toolbar", class = "fb-toolbar" }, {
+	return mk_el("div", { key = "toolbar", class = "fb-toolbar" }, {
 		title,
-		ui.node("row", { key = "spacer", grow = 1 }),
+		mk_node("row", { key = "spacer", grow = 1 }),
 		count,
 		filter,
 		hide,
@@ -2569,14 +2883,14 @@ local function toolbar(state: State): Node
 	})
 end
 
-local function inspector_overlay(state: State, modal: InspectorModal): Node?
+local function inspector_overlay(state: State, modal: InspectorModal, day_ctx: DayContext): Node?
 	local lane_index, card_index, lane, card = find_card_by_id(state, modal.card_id)
 	if not (lane_index and card_index and lane and card) then
 		return nil
 	end
 	local meta = card.meta
 	local children: { Node } = {
-		ui.button("", {
+		mk_button("", {
 			key = "close",
 			icon = "x",
 			size = "sm",
@@ -2587,7 +2901,7 @@ local function inspector_overlay(state: State, modal: InspectorModal): Node?
 	}
 
 	local status_nodes: { Node } = {
-		ui.button(if card.done then "Completed" else "Mark done", {
+		mk_button(if card.done then "Completed" else "Mark done", {
 			key = "toggle-btn",
 			icon = "check",
 			size = "sm",
@@ -2595,25 +2909,28 @@ local function inspector_overlay(state: State, modal: InspectorModal): Node?
 			on = card.done,
 			actions = { click = "toggle_inspected=" .. card.id },
 		}),
-		ui.badge(lane.title, if lane.done then "success" else "accent"),
+		mk_badge(lane.title, if lane.done then "success" else "accent"),
 	}
 	if meta.due then
-		status_nodes[#status_nodes + 1] = with(ui.badge(format_due_label(meta.due, meta.due_tone), meta.due_tone or "muted"), {
-			title = "Due " .. meta.due,
-		})
+		local tone = due_tone_for(meta.due, card.done, day_ctx)
+		status_nodes[#status_nodes + 1] = mk_badge(
+			format_due_label_cached(meta, card.done, tone, day_ctx),
+			tone or "muted",
+			{ title = "Due " .. meta.due }
+		)
 	end
-	children[#children + 1] = ui.node("row", { key = "status-row", gap = "sm", wrap = true }, status_nodes)
+	children[#children + 1] = mk_node("row", { key = "status-row", gap = "sm", wrap = true }, status_nodes)
 
 	if #meta.tags > 0 then
 		local tag_nodes: { Node } = {}
 		for i, tag in ipairs(meta.tags) do
-			tag_nodes[#tag_nodes + 1] = with(ui.badge("#" .. tag, "muted"), {
+			tag_nodes[#tag_nodes + 1] = mk_badge("#" .. tag, "muted", {
 				key = "itag-" .. i,
 				title = "Filter by #" .. tag,
 				actions = { click = "filter_tag=" .. tag },
 			})
 		end
-		children[#children + 1] = ui.node("row", { key = "tags-row", gap = "xs", wrap = true }, tag_nodes)
+		children[#children + 1] = mk_node("row", { key = "tags-row", gap = "xs", wrap = true }, tag_nodes)
 	end
 
 	if #state.lanes > 1 then
@@ -2621,7 +2938,7 @@ local function inspector_overlay(state: State, modal: InspectorModal): Node?
 		local move_buttons: { Node } = {}
 		for idx, candidate in ipairs(state.lanes) do
 			local current = idx == lane_index
-			move_buttons[#move_buttons + 1] = ui.button(candidate.title, {
+			move_buttons[#move_buttons + 1] = mk_button(candidate.title, {
 				key = "mv-" .. candidate.id,
 				size = "sm",
 				variant = if current then "default" else "quiet",
@@ -2630,49 +2947,49 @@ local function inspector_overlay(state: State, modal: InspectorModal): Node?
 				actions = { click = "move_card:" .. card.id .. ":" .. candidate.id },
 			})
 		end
-		children[#children + 1] = ui.el("div", { key = "move-section", class = "fb-insp-section" }, {
-			ui.text({ ui.span("Move to lane", "muted") }),
-			ui.node("row", { key = "move-row", gap = "xs", wrap = true }, move_buttons),
+		children[#children + 1] = mk_el("div", { key = "move-section", class = "fb-insp-section" }, {
+			mk_text({ mk_span("Move to lane", "muted") }),
+			mk_node("row", { key = "move-row", gap = "xs", wrap = true }, move_buttons),
 		})
 	end
 
 	children[#children + 1] = ui.rule("")
-	local sub_head_spans: { Span } = { ui.span("Subtasks", "strong") }
+	local sub_head_spans: { Span } = { mk_span("Subtasks", "strong") }
 	if meta.sub_total > 0 then
-		table.insert(sub_head_spans, ui.span(" " .. tostring(meta.sub_done) .. "/" .. tostring(meta.sub_total), "muted"))
+		table.insert(sub_head_spans, mk_span(" " .. tostring(meta.sub_done) .. "/" .. tostring(meta.sub_total), "muted"))
 	end
 	local sub_rows: { Node } = {
-		ui.text(sub_head_spans),
+		mk_text(sub_head_spans),
 	}
 	if meta.sub_total > 0 then
 		sub_rows[#sub_rows + 1] = ui.progress(meta.sub_done / meta.sub_total, {
-			ui.span(tostring(meta.sub_done) .. " of " .. tostring(meta.sub_total) .. " done", "muted"),
+			mk_span(tostring(meta.sub_done) .. " of " .. tostring(meta.sub_total) .. " done", "muted"),
 		})
 	end
 	for i, sub in ipairs(meta.subtasks) do
 		local sub_label = if sub.text ~= "" then sub.text else "(empty subtask)"
-		sub_rows[#sub_rows + 1] = ui.el("div", {
+		sub_rows[#sub_rows + 1] = mk_el("div", {
 			key = "sub-" .. i,
 			class = "fb-insp-sub" .. (if sub.done then " fb-done" else ""),
 		}, {
-			ui.el("input", {
+			mk_el("input", {
 				key = "cb",
 				type = "checkbox",
 				name = "subtask:" .. card.id .. ":" .. sub.line_index,
 				checked = sub.done,
 				aria = (if sub.done then "Mark subtask incomplete: " else "Mark subtask complete: ") .. sub_label,
 			}),
-			ui.el("div", {
+			mk_el("div", {
 				key = "lbl",
 				class = "fb-insp-sub-text",
 			}, {
-				ui.text(parse_inline_spans(sub_label)),
+				mk_text(parse_inline_spans(sub_label)),
 			}),
 		})
 	end
-	sub_rows[#sub_rows + 1] = ui.el("div", { key = "subtask-add-row", class = "fb-sub-add-row" }, {
-		ui.el("div", { key = "subtask-input-wrap", class = "fb-sub-add-input" }, {
-			ui.node("input", {
+	sub_rows[#sub_rows + 1] = mk_el("div", { key = "subtask-add-row", class = "fb-sub-add-row" }, {
+		mk_el("div", { key = "subtask-input-wrap", class = "fb-sub-add-input" }, {
+			mk_node("input", {
 				key = "subtask-input",
 				text = modal.subtask_draft,
 				cursor = modal.subtask_cursor,
@@ -2680,7 +2997,7 @@ local function inspector_overlay(state: State, modal: InspectorModal): Node?
 				aria = "Add a subtask",
 			}),
 		}),
-		ui.button("Add", {
+		mk_button("Add", {
 			key = "subtask-add-btn",
 			icon = "plus",
 			size = "sm",
@@ -2689,32 +3006,32 @@ local function inspector_overlay(state: State, modal: InspectorModal): Node?
 			actions = { click = "add_subtask" },
 		}),
 	})
-	children[#children + 1] = ui.el("div", { key = "subtasks", class = "fb-insp-section" }, sub_rows)
+	children[#children + 1] = mk_el("div", { key = "subtasks", class = "fb-insp-section" }, sub_rows)
 
 	if meta.notes_md ~= "" then
 		children[#children + 1] = ui.rule("")
-		children[#children + 1] = ui.el("div", { key = "notes", class = "fb-insp-section" }, {
-			ui.text({ ui.span("Notes", "strong") }),
+		children[#children + 1] = mk_el("div", { key = "notes", class = "fb-insp-section" }, {
+			mk_text({ mk_span("Notes", "strong") }),
 			ui.md(meta.notes_md, { run = false }),
 		})
 	end
 
-	children[#children + 1] = ui.node("row", { key = "foot", gap = "sm", justify = "end" }, {
-		ui.button("Delete", {
+	children[#children + 1] = mk_node("row", { key = "foot", gap = "sm", justify = "end" }, {
+		mk_button("Delete", {
 			key = "del",
 			icon = "trash",
 			size = "sm",
 			variant = "danger",
 			actions = { click = "delete_card:" .. card.id },
 		}),
-		ui.button("Edit", {
+		mk_button("Edit", {
 			key = "edit",
 			icon = "pencil",
 			size = "sm",
 			variant = "quiet",
 			actions = { click = "edit_card:" .. card.id },
 		}),
-		ui.button("Send to Agent", {
+		mk_button("Send to Agent", {
 			key = "agent",
 			icon = "sparkle",
 			size = "sm",
@@ -2723,7 +3040,7 @@ local function inspector_overlay(state: State, modal: InspectorModal): Node?
 		}),
 	})
 
-	return ui.node("overlay", {
+	return mk_node("overlay", {
 		key = "inspector",
 		side = "right",
 		size = "md",
@@ -2745,7 +3062,7 @@ local function diff_overlay(state: State): Node?
 	local local_text = serialize(state)
 	local disk_text = state.conflict_disk_text or ""
 	local patch = unified_diff(disk_text, local_text, display_name)
-	return ui.node("overlay", {
+	return mk_node("overlay", {
 		key = "diff-modal",
 		anchor = "center",
 		size = "lg",
@@ -2757,7 +3074,7 @@ local function diff_overlay(state: State): Node?
 		foot = "layer.diff-modal.foot",
 		actions = { outside = "close_modal" },
 	}, {
-		ui.button("", {
+		mk_button("", {
 			key = "close",
 			icon = "x",
 			size = "sm",
@@ -2766,21 +3083,21 @@ local function diff_overlay(state: State): Node?
 			actions = { click = "close_modal" },
 		}),
 		ui.diff(patch, state.path),
-		ui.node("row", { key = "foot", gap = "sm", justify = "end" }, {
-			ui.button("Cancel", {
+		mk_node("row", { key = "foot", gap = "sm", justify = "end" }, {
+			mk_button("Cancel", {
 				key = "cancel",
 				size = "sm",
 				variant = "quiet",
 				keys = { "esc" },
 				actions = { click = "close_modal" },
 			}),
-			ui.button("Reload from disk", {
+			mk_button("Reload from disk", {
 				key = "reload",
 				icon = "repeat",
 				size = "sm",
 				actions = { click = "refresh" },
 			}),
-			ui.button("Overwrite file on disk", {
+			mk_button("Overwrite file on disk", {
 				key = "overwrite",
 				size = "sm",
 				variant = "danger",
@@ -2798,7 +3115,7 @@ local function confirm_delete_lane_overlay(state: State, lane_id: number): Node?
 	local count = #lane.cards
 	local noun = if count == 1 then "card" else "cards"
 	local prompt = "Delete '" .. lane.title .. "' and its " .. tostring(count) .. " " .. noun .. "?"
-	return ui.node("overlay", {
+	return mk_node("overlay", {
 		key = "confirm-delete-lane",
 		anchor = "center",
 		size = "sm",
@@ -2810,7 +3127,7 @@ local function confirm_delete_lane_overlay(state: State, lane_id: number): Node?
 		foot = "layer.confirm-delete-lane.foot",
 		actions = { outside = "close_modal" },
 	}, {
-		ui.button("", {
+		mk_button("", {
 			key = "close",
 			icon = "x",
 			size = "sm",
@@ -2818,17 +3135,17 @@ local function confirm_delete_lane_overlay(state: State, lane_id: number): Node?
 			title = "Cancel",
 			actions = { click = "close_modal" },
 		}),
-		ui.text({ ui.span(prompt) }),
-		ui.text({ ui.span("You can undo this with " .. undo_hint() .. ".", "muted") }),
-		ui.node("row", { key = "foot", gap = "sm", justify = "end" }, {
-			ui.button("Cancel", {
+		mk_text({ mk_span(prompt) }),
+		mk_text({ mk_span("You can undo this with " .. undo_hint() .. ".", "muted") }),
+		mk_node("row", { key = "foot", gap = "sm", justify = "end" }, {
+			mk_button("Cancel", {
 				key = "cancel",
 				size = "sm",
 				variant = "quiet",
 				keys = { "esc" },
 				actions = { click = "close_modal" },
 			}),
-			ui.button("Delete lane", {
+			mk_button("Delete lane", {
 				key = "confirm",
 				icon = "trash",
 				size = "sm",
@@ -2841,28 +3158,28 @@ end
 
 local function shortcuts_overlay(): Node
 	local nav_items: { { Spans } } = {
-		{ { ui.span("↑ ↓ ← →", "key") }, "Move card selection" },
-		{ { ui.span("Esc", "key") }, "Close overlay, clear filter, or deselect" },
+		{ { mk_span("↑ ↓ ← →", "key") }, "Move card selection" },
+		{ { mk_span("Esc", "key") }, "Close overlay, clear filter, or deselect" },
 	}
 	local card_items: { { Spans } } = {
-		{ { ui.span("Space", "key") }, "Toggle card complete" },
-		{ { ui.span("Enter", "key") }, "Edit selected card" },
-		{ { ui.span("i", "key"), " / ", ui.span("Shift+Enter", "key") }, "Toggle card inspector" },
-		{ { ui.span("o", "key") }, "New card below selection" },
-		{ { ui.span("n", "key") }, "New card at bottom of lane" },
-		{ { ui.span("[", "key"), " / ", ui.span("]", "key") }, "Reorder card up or down" },
-		{ { ui.span("Shift+←", "key"), " / ", ui.span("Shift+→", "key") }, "Move card to adjacent lane" },
-		{ { ui.span("Delete", "key") }, "Delete selected card" },
+		{ { mk_span("Space", "key") }, "Toggle card complete" },
+		{ { mk_span("Enter", "key") }, "Edit selected card" },
+		{ { mk_span("i", "key"), " / ", mk_span("Shift+Enter", "key") }, "Toggle card inspector" },
+		{ { mk_span("o", "key") }, "New card below selection" },
+		{ { mk_span("n", "key") }, "New card at bottom of lane" },
+		{ { mk_span("[", "key"), " / ", mk_span("]", "key") }, "Reorder card up or down" },
+		{ { mk_span("Shift+←", "key"), " / ", mk_span("Shift+→", "key") }, "Move card to adjacent lane" },
+		{ { mk_span("Delete", "key") }, "Delete selected card" },
 	}
 	local view_items: { { Spans } } = {
-		{ { ui.span("/", "key") }, "Focus filter (use #tag for exact tag match)" },
-		{ { ui.span("v", "key") }, "Switch Board / List view" },
-		{ { ui.span("Shift+X", "key") }, "Hide or show completed cards" },
-		{ { ui.span("Cmd+Z", "key"), " / ", ui.span("Ctrl+Z", "key") }, "Undo board change" },
-		{ { ui.span("Cmd+Shift+Z", "key"), " / ", ui.span("Ctrl+Y", "key") }, "Redo board change" },
-		{ { ui.span("?", "key") }, "Show keyboard shortcuts" },
+		{ { mk_span("/", "key") }, "Focus filter (use #tag for exact tag match)" },
+		{ { mk_span("v", "key") }, "Switch Board / List view" },
+		{ { mk_span("Shift+X", "key") }, "Hide or show completed cards" },
+		{ { mk_span("Cmd+Z", "key"), " / ", mk_span("Ctrl+Z", "key") }, "Undo board change" },
+		{ { mk_span("Cmd+Shift+Z", "key"), " / ", mk_span("Ctrl+Y", "key") }, "Redo board change" },
+		{ { mk_span("?", "key") }, "Show keyboard shortcuts" },
 	}
-	return ui.node("overlay", {
+	return mk_node("overlay", {
 		key = "shortcuts-modal",
 		anchor = "center",
 		size = "md",
@@ -2873,7 +3190,7 @@ local function shortcuts_overlay(): Node
 		foot = "layer.shortcuts-modal.foot",
 		actions = { outside = "close_modal" },
 	}, {
-		ui.button("", {
+		mk_button("", {
 			key = "close",
 			icon = "x",
 			size = "sm",
@@ -2881,20 +3198,20 @@ local function shortcuts_overlay(): Node
 			title = "Close shortcuts",
 			actions = { click = "close_modal" },
 		}),
-		ui.el("div", { key = "group-nav", class = "fb-shortcuts-group" }, {
-			ui.text({ ui.span("Navigation", "strong") }),
+		mk_el("div", { key = "group-nav", class = "fb-shortcuts-group" }, {
+			mk_text({ mk_span("Navigation", "strong") }),
 			ui.kv(nav_items),
 		}),
-		ui.el("div", { key = "group-cards", class = "fb-shortcuts-group" }, {
-			ui.text({ ui.span("Cards", "strong") }),
+		mk_el("div", { key = "group-cards", class = "fb-shortcuts-group" }, {
+			mk_text({ mk_span("Cards", "strong") }),
 			ui.kv(card_items),
 		}),
-		ui.el("div", { key = "group-view", class = "fb-shortcuts-group" }, {
-			ui.text({ ui.span("View & history", "strong") }),
+		mk_el("div", { key = "group-view", class = "fb-shortcuts-group" }, {
+			mk_text({ mk_span("View & history", "strong") }),
 			ui.kv(view_items),
 		}),
-		ui.node("row", { key = "foot", gap = "sm", justify = "end" }, {
-			ui.button("Close", {
+		mk_node("row", { key = "foot", gap = "sm", justify = "end" }, {
+			mk_button("Close", {
 				key = "done",
 				size = "sm",
 				variant = "quiet",
@@ -2906,23 +3223,23 @@ local function shortcuts_overlay(): Node
 end
 
 local function empty_starter_view(state: State): Node
-	return ui.el("div", { key = "content", class = "fb-empty" }, {
-		ui.el("div", { key = "card", class = "fb-empty-card" }, {
-			ui.text({ ui.span("Empty board", "title") }),
-			ui.text({
-				ui.span(
+	return mk_el("div", { key = "content", class = "fb-empty" }, {
+		mk_el("div", { key = "card", class = "fb-empty-card" }, {
+			mk_text({ mk_span("Empty board", "title") }),
+			mk_text({
+				mk_span(
 					"No lanes found in " .. basename(clean_display_path(state.path)) .. ". Start with default lanes or add your own.",
 					"muted"
 				),
 			}),
-			ui.node("row", { key = "actions", gap = "sm" }, {
-				ui.button("Create Todo / Doing / Done", {
+			mk_node("row", { key = "actions", gap = "sm" }, {
+				mk_button("Create Todo / Doing / Done", {
 					key = "starter",
 					icon = "plus",
 					variant = "primary",
 					actions = { click = "init_starter" },
 				}),
-				ui.button("Add lane", {
+				mk_button("Add lane", {
 					key = "add-lane",
 					icon = "plus",
 					variant = "quiet",
@@ -2945,7 +3262,7 @@ local function empty_filter_view(state: State): Node
 	end
 	local action_nodes: { Node } = {}
 	if query ~= "" then
-		action_nodes[#action_nodes + 1] = ui.button("Clear filter", {
+		action_nodes[#action_nodes + 1] = mk_button("Clear filter", {
 			key = "clear-filter",
 			icon = "x",
 			variant = "primary",
@@ -2953,30 +3270,33 @@ local function empty_filter_view(state: State): Node
 		})
 	end
 	if state.hide_done then
-		action_nodes[#action_nodes + 1] = ui.button("Show done cards", {
+		action_nodes[#action_nodes + 1] = mk_button("Show done cards", {
 			key = "show-done",
 			icon = "eye",
 			variant = if query == "" then "primary" else "quiet",
 			actions = { click = "hide_done" },
 		})
 	end
-	return ui.el("div", { key = "content", class = "fb-empty" }, {
-		ui.el("div", { key = "card", class = "fb-empty-card" }, {
-			ui.text({ ui.span("No matching cards", "title") }),
-			ui.text({ ui.span(detail, "muted") }),
-			ui.node("row", { key = "actions", gap = "sm" }, action_nodes),
+	return mk_el("div", { key = "content", class = "fb-empty" }, {
+		mk_el("div", { key = "card", class = "fb-empty-card" }, {
+			mk_text({ mk_span("No matching cards", "title") }),
+			mk_text({ mk_span(detail, "muted") }),
+			mk_node("row", { key = "actions", gap = "sm" }, action_nodes),
 		}),
 	})
 end
 
 local function build_view(state: State, _cx: BlockCx): BlockView
-	local has_filter = trim(state.filter) ~= ""
-	local total_cards = 0
-	local total_visible_cards = 0
-	for _, lane in ipairs(state.lanes) do
-		total_cards += #lane.cards
-		total_visible_cards += #visible_cards(state, lane)
+	local day_ctx = get_day_context()
+	local visible_by_lane, has_filter, total_cards, total_visible_cards = compute_visibility(state)
+	local use_motion = (total_visible_cards <= MOTION_CARD_LIMIT)
+		and (state.last_rendered_view == nil or state.last_rendered_view == state.view)
+	local lsig_parts: { string } = {}
+	for i, lane in ipairs(state.lanes) do
+		lsig_parts[i] = tostring(lane.id) .. ":" .. lane.title .. ":" .. (if lane.done then "1" else "0")
 	end
+	local lanes_sig = table.concat(lsig_parts, "\n")
+
 	local all_filtered_out = #state.lanes > 0
 		and state.editing == nil
 		and total_visible_cards == 0
@@ -2988,19 +3308,16 @@ local function build_view(state: State, _cx: BlockCx): BlockView
 	elseif all_filtered_out then
 		content = empty_filter_view(state)
 	elseif state.view == "board" then
-		local packed = packed_visible_columns(state)
+		local packed, lane_index_by_id = packed_visible_columns(state, visible_by_lane, has_filter)
 		local groups: { { key: string, lanes: { Node } } } = {}
-		local lane_index_by_id: { [number]: number } = {}
-		for idx, lane in ipairs(state.lanes) do
-			lane_index_by_id[lane.id] = idx
-		end
 		for _, group in ipairs(packed) do
 			local key = "col-" .. group[1].id
 			local lanes: { Node } = {}
 			for _, lane in ipairs(group) do
 				local idx = lane_index_by_id[lane.id]
 				if idx then
-					local node = lane_view(state, idx, lane)
+					local node =
+						lane_view(state, idx, lane, visible_by_lane[idx], has_filter, use_motion, lanes_sig, day_ctx)
 					if node then
 						lanes[#lanes + 1] = node
 					end
@@ -3014,65 +3331,74 @@ local function build_view(state: State, _cx: BlockCx): BlockView
 			groups[1] = { key = "col-empty", lanes = {} }
 		end
 		local last = groups[#groups]
-		last.lanes[#last.lanes + 1] = ui.el("div", { key = "add-lane", class = "fb-add" }, {
-			with(ui.button("Add lane", {
+		last.lanes[#last.lanes + 1] = mk_el("div", { key = "add-lane", class = "fb-add" }, {
+			mk_button("Add lane", {
 				key = "btn",
 				icon = "plus",
 				variant = "quiet",
-			}), { actions = { click = "new_lane" } }),
+				actions = { click = "new_lane" },
+			}),
 		})
 		local columns: { Node } = {}
 		for _, group in ipairs(groups) do
-			columns[#columns + 1] = ui.el("div", { key = group.key, class = "fb-col" }, group.lanes)
+			columns[#columns + 1] = mk_el("div", { key = group.key, class = "fb-col" }, group.lanes)
 		end
-		content = ui.el("div", {
+		local cols_props: { [string]: any } = {
 			key = "content",
 			class = "fb-cols",
-			transition = "layout",
-			transitionMs = 180,
-		}, columns)
+		}
+		if use_motion then
+			cols_props.transition = "layout"
+			cols_props.transitionMs = 180
+		end
+		content = mk_el("div", cols_props, columns)
 	else
 		local lanes: { Node } = {}
 		for index, lane in ipairs(state.lanes) do
-			local node = lane_view(state, index, lane)
+			local node =
+				lane_view(state, index, lane, visible_by_lane[index], has_filter, use_motion, lanes_sig, day_ctx)
 			if node then
-				table.insert(lanes, node)
+				lanes[#lanes + 1] = node
 			end
 		end
-		lanes[#lanes + 1] = with(ui.button("Add lane", {
+		lanes[#lanes + 1] = mk_button("Add lane", {
 			key = "add-lane",
 			icon = "plus",
 			variant = "quiet",
-		}), { actions = { click = "new_lane" } })
-		content = ui.el("div", {
+			actions = { click = "new_lane" },
+		})
+		local list_props: { [string]: any } = {
 			key = "content",
 			class = "fb-lanes fb-list",
-			transition = "layout",
-			transitionMs = 180,
-		}, lanes)
+		}
+		if use_motion then
+			list_props.transition = "layout"
+			list_props.transitionMs = 180
+		end
+		content = mk_el("div", list_props, lanes)
 	end
 
-	local children: { Node } = { toolbar(state) }
+	local children: { Node } = { toolbar(state, day_ctx) }
 	if state.conflict then
-		children[#children + 1] = ui.el("div", { key = "conflict", class = "fb-banner fb-banner-warn" }, {
-			ui.el("div", { key = "msg", class = "fb-banner-text" }, {
-				ui.text({
-					ui.span("Board changed on disk", "strong"),
-					ui.span(" · " .. (state.error or "Reload from disk, inspect the diff, or overwrite."), "muted"),
+		children[#children + 1] = mk_el("div", { key = "conflict", class = "fb-banner fb-banner-warn" }, {
+			mk_el("div", { key = "msg", class = "fb-banner-text" }, {
+				mk_text({
+					mk_span("Board changed on disk", "strong"),
+					mk_span(" · " .. (state.error or "Reload from disk, inspect the diff, or overwrite."), "muted"),
 				}),
 			}),
-			ui.node("row", { key = "actions", gap = "sm" }, {
-				ui.button("Reload from disk", { key = "reload", icon = "repeat", size = "sm", actions = { click = "refresh" } }),
-				ui.button("View diff", { key = "diff", icon = "warn", size = "sm", actions = { click = "show_diff" } }),
-				ui.button("Overwrite", { key = "overwrite", size = "sm", variant = "danger", actions = { click = "force_write" } }),
+			mk_node("row", { key = "actions", gap = "sm" }, {
+				mk_button("Reload from disk", { key = "reload", icon = "repeat", size = "sm", actions = { click = "refresh" } }),
+				mk_button("View diff", { key = "diff", icon = "warn", size = "sm", actions = { click = "show_diff" } }),
+				mk_button("Overwrite", { key = "overwrite", size = "sm", variant = "danger", actions = { click = "force_write" } }),
 			}),
 		})
 	elseif state.error then
-		children[#children + 1] = ui.el("div", { key = "error", class = "fb-banner fb-banner-error" }, {
-			ui.el("div", { key = "msg", class = "fb-banner-text" }, {
-				ui.text({ ui.span(state.error, "error") }),
+		children[#children + 1] = mk_el("div", { key = "error", class = "fb-banner fb-banner-error" }, {
+			mk_el("div", { key = "msg", class = "fb-banner-text" }, {
+				mk_text({ mk_span(state.error, "error") }),
 			}),
-			ui.button("", {
+			mk_button("", {
 				key = "dismiss",
 				icon = "x",
 				size = "sm",
@@ -3094,11 +3420,12 @@ local function build_view(state: State, _cx: BlockCx): BlockView
 	elseif modal.kind == "shortcuts" then
 		overlay = shortcuts_overlay()
 	elseif modal.kind == "inspector" then
-		overlay = inspector_overlay(state, modal)
+		overlay = inspector_overlay(state, modal, day_ctx)
 	end
+	state.last_rendered_view = state.view
 	return {
-		main = ui.col({ ui.el("div", { key = "root", class = "fb-root" }, children) }),
-		layer = if overlay then ui.col({ overlay }) else nil,
+		main = mk_col({ mk_el("div", { key = "root", class = "fb-root" }, children) }),
+		layer = if overlay then mk_col({ overlay }) else nil,
 	}
 end
 
@@ -3248,35 +3575,34 @@ end
 type NavColumn = { { lane: number, card: number } }
 
 local function visual_columns_for_nav(state: State): { NavColumn }
-	local lane_index_by_id: { [number]: number } = {}
-	for i, lane in ipairs(state.lanes) do
-		lane_index_by_id[lane.id] = i
-	end
+	local visible_by_lane, has_filter = compute_visibility(state)
 	local cols: { NavColumn } = {}
 	if state.view == "board" then
-		for _, group in ipairs(packed_visible_columns(state)) do
+		local groups, lane_index_by_id = packed_visible_columns(state, visible_by_lane, has_filter)
+		for _, group in ipairs(groups) do
 			local col_cards: NavColumn = {}
 			for _, lane in ipairs(group) do
 				local lane_idx = lane_index_by_id[lane.id]
 				if lane_idx and state.folded[tostring(lane.id)] ~= true then
-					for _, card_idx in ipairs(visible_cards(state, lane)) do
-						table.insert(col_cards, { lane = lane_idx, card = card_idx })
+					for _, card_idx in ipairs(visible_by_lane[lane_idx]) do
+						col_cards[#col_cards + 1] = { lane = lane_idx, card = card_idx }
 					end
 				end
 			end
 			if #col_cards > 0 then
-				table.insert(cols, col_cards)
+				cols[#cols + 1] = col_cards
 			end
 		end
 	else
 		for lane_idx, lane in ipairs(state.lanes) do
-			if lane_is_visible(state, lane_idx, lane) and state.folded[tostring(lane.id)] ~= true then
+			local vis_cards = visible_by_lane[lane_idx]
+			if lane_is_visible_with(state, lane_idx, has_filter, vis_cards) and state.folded[tostring(lane.id)] ~= true then
 				local lane_cards: NavColumn = {}
-				for _, card_idx in ipairs(visible_cards(state, lane)) do
-					table.insert(lane_cards, { lane = lane_idx, card = card_idx })
+				for _, card_idx in ipairs(vis_cards) do
+					lane_cards[#lane_cards + 1] = { lane = lane_idx, card = card_idx }
 				end
 				if #lane_cards > 0 then
-					table.insert(cols, lane_cards)
+					cols[#cols + 1] = lane_cards
 				end
 			end
 		end
@@ -3366,11 +3692,12 @@ local function visible_slot_to_lane_index(
 	src_idx: number,
 	zero_based_visible_slot: number
 ): number
+	local query = parse_filter(state.filter)
 	local remaining_vis: { number } = {}
 	for i, c in ipairs(lane.cards) do
-		if i ~= src_idx and card_matches(state, c) then
+		if i ~= src_idx and card_matches_query(state.hide_done, query, c) then
 			local adjusted = if i > src_idx then i - 1 else i
-			table.insert(remaining_vis, adjusted)
+			remaining_vis[#remaining_vis + 1] = adjusted
 		end
 	end
 	if zero_based_visible_slot <= 0 then
@@ -3462,6 +3789,7 @@ local function reload_from_disk(state: State, cx: BlockCx?, preserve_ids: boolea
 			state.file_missing = true
 			state.disk_text = nil
 			state.disk_hash = nil
+			state.clean_text = ""
 			state.selected = nil
 			close_modal(state, cx)
 		else
@@ -3938,7 +4266,7 @@ local function start_sync_loop(state: State, cx: BlockCx)
 				end
 			else
 				local ok, current = pcall(tern.fs.read, state.path, MAX_BOARD_BYTES)
-				if ok and type(current) == "string" then
+				if ok and type(current) == "string" and current ~= state.disk_text then
 					local hash = tern.sha256(current)
 					if state.disk_hash ~= nil and hash ~= state.disk_hash then
 						local local_text = serialize(state)
@@ -4064,6 +4392,7 @@ tern.block.define("board", {
 			filter_undo = {},
 			hide_done = saved_hide_done,
 			view = saved_view,
+			last_rendered_view = nil,
 			folded = saved_folded,
 			editing = nil,
 			focus = nil,
