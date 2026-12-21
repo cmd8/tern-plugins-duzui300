@@ -3167,7 +3167,6 @@ local function build_settings_menu_items(state: any): { any }
 		id = "toggle-compact",
 		label = "Compact overview",
 		checked = state.compact_cards,
-		keys = { "c" },
 	}
 	items[#items + 1] = {
 		id = "toggle-hidden",
@@ -3238,21 +3237,22 @@ local function build_topbar(state: any): Node
 		ui.button("Jump", {
 			key = "jump-btn",
 			icon = "search",
-			keys = { "g" },
+			keys = { "f" },
 			size = "sm",
 			variant = "quiet",
 			disabled = snap == nil and state.root == "",
-			title = "Jump to folder (g)",
+			title = "Jump to folder (f)",
 			actions = { click = "jump-folder" },
 		}),
 		ui.button(git_label, {
 			key = "git-btn",
 			icon = "branch",
+			keys = { "g" },
 			size = "sm",
 			variant = state.git_only and "default" or "quiet",
 			on = state.git_only,
 			tone = (state.git_only or total_dirty > 0) and "warning" or nil,
-			title = "Show only Git-modified files",
+			title = "Show only Git-modified files (g)",
 			actions = { click = "toggle-git" },
 		}),
 		ui.button(state.compact_cards and "Compact: on" or "Compact", {
@@ -3282,7 +3282,7 @@ local function build_topbar(state: any): Node
 			size = "sm",
 			variant = state.pinned and "default" or "quiet",
 			on = state.pinned,
-			title = state.pinned and "Pinned to current folder (click to follow focused pane)" or "Following focused pane in this tab (click to pin)",
+			title = state.pinned and "Pinned to current folder (click or press p to follow focused pane)" or "Following focused pane in this tab (click or press p to pin)",
 			actions = { click = "toggle-pin" },
 		}),
 		ui.node("menu", {
@@ -3875,8 +3875,10 @@ local function build_dock(state: any): Node
 		ui.span("↵", "key"), ui.span(" open · ", "muted"),
 		ui.span("space", "key"), ui.span(" glimpse · ", "muted"),
 		ui.span("o", "key"), ui.span(" root · ", "muted"),
-		ui.span("g", "key"), ui.span(" jump · ", "muted"),
+		ui.span("f", "key"), ui.span(" jump · ", "muted"),
+		ui.span("g", "key"), ui.span(" git · ", "muted"),
 		ui.span("c", "key"), ui.span(" compact · ", "muted"),
+		ui.span("p", "key"), ui.span(" pin · ", "muted"),
 		ui.span("f2", "key"), ui.span(" rename · ", "muted"),
 		ui.span("d", "key"), ui.span(" delete · ", "muted"),
 		ui.span("⌫", "key"), ui.span(" up · ", "muted"),
@@ -3989,6 +3991,16 @@ local function toggle_compact_mode(state: any, cx: BlockCx)
 	state.collapse_ver = (state.collapse_ver or 0) + 1
 	cancel_pending_drawer(state)
 	ensure_selection_for_view(state, cx, nil, true)
+end
+
+local function toggle_git_filter(state: any, cx: BlockCx)
+	state.git_only = not state.git_only
+	state.preview_tab = default_preview_tab(state)
+	ensure_selection_for_view(state, cx, nil, true)
+end
+
+local function toggle_pin(state: any)
+	state.pinned = not state.pinned
 end
 
 local function extract_dragged_card_key(ev: UiEvent): string?
@@ -4371,11 +4383,17 @@ local block_def: BlockDef<any> = {
 		elseif k.name == "o" and no_mod then
 			trigger_prompt_root(state, cx)
 			return true
-		elseif k.name == "g" and no_mod then
+		elseif k.name == "f" and no_mod then
 			trigger_pick_folder(state, cx)
+			return true
+		elseif k.name == "g" and no_mod then
+			toggle_git_filter(state, cx)
 			return true
 		elseif k.name == "c" and no_mod then
 			toggle_compact_mode(state, cx)
+			return true
+		elseif k.name == "p" and no_mod then
+			toggle_pin(state)
 			return true
 		elseif k.name == "r" and no_mod then
 			cache_delete_root(state, state.root, state.show_hidden)
@@ -4612,9 +4630,7 @@ local block_def: BlockDef<any> = {
 			ensure_selection_for_view(state, cx, nil, true)
 			return
 		elseif act == "toggle-git" then
-			state.git_only = not state.git_only
-			state.preview_tab = default_preview_tab(state)
-			ensure_selection_for_view(state, cx, nil, true)
+			toggle_git_filter(state, cx)
 			return
 		elseif act == "toggle-hidden" then
 			state.show_hidden = not state.show_hidden
@@ -4622,7 +4638,7 @@ local block_def: BlockDef<any> = {
 			trigger_scan(state, cx, true)
 			return
 		elseif act == "toggle-pin" then
-			state.pinned = not state.pinned
+			toggle_pin(state)
 			return
 		elseif act == "refresh" then
 			cache_delete_root(state, state.root, state.show_hidden)
