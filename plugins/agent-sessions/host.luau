@@ -152,15 +152,6 @@ local function encode_link(action: string, payload: any): string
 	return "tern-agent-sessions://" .. action .. "?p=" .. b64
 end
 
-local function pane_alive(pane: number): boolean
-	local ok, list = pcall(tern.pane.list)
-	if not ok or type(list) ~= "table" then return true end
-	for _, p in ipairs(list) do
-		if p.pane == pane then return true end
-	end
-	return false
-end
-
 local function kv_table(key: string): { [string]: any }
 	local ok, v = pcall(tern.kv.get, key)
 	if ok and type(v) == "table" then return v end
@@ -434,12 +425,17 @@ local function filtered_items(state: any): ({ any }, { [string]: number })
 	return items, counts
 end
 
-local function build_entries(state: any, items: { any }): ({ any }, { [string]: { any } }, { string })
-	local today_ms, yesterday_ms, week_ms = recent_boundaries()
+local function build_entries(state: any, items: { any }, today_ms: number?, yesterday_ms: number?, week_ms: number?): ({ any }, { [string]: { any } }, { string })
+	local t_ms, y_ms, w_ms
+	if today_ms ~= nil and yesterday_ms ~= nil and week_ms ~= nil then
+		t_ms, y_ms, w_ms = today_ms, yesterday_ms, week_ms
+	else
+		t_ms, y_ms, w_ms = recent_boundaries()
+	end
 	local groups: { [string]: { any } } = {}
 	local order: { string } = {}
 	for _, s in ipairs(items) do
-		local g = group_of(state, s, today_ms, yesterday_ms, week_ms)
+		local g = group_of(state, s, t_ms, y_ms, w_ms)
 		if not groups[g] then
 			groups[g] = {}
 			order[#order + 1] = g
@@ -475,20 +471,21 @@ local function load_transcript(state: any, cx: BlockCx, s: any)
 	state.detail_key = k
 	state.transcript = nil
 	state.transcript_loading = true
+	local seq = (state.transcript_seq or 0) + 1
+	state.transcript_seq = seq
 	local ok, err = pcall(function()
 		tern.process.run(
 			{ "node", DIR .. "/transcript.js", "--agent", s.agent, "--path", s.path or "", "--id", s.id },
 			{ timeout_ms = 30000 },
 			function(r)
-				if not pane_alive(cx.pane) then return end
-				if state.detail_key ~= k then return end
+				if state.unmounted or state.transcript_seq ~= seq or state.detail_key ~= k then return end
 				state.transcript_loading = false
 				if r.status == 0 and r.stdout ~= "" then
 					state.transcript = r.stdout
 				else
 					state.transcript = "_Could not read this transcript._\n\n```\n" .. (r.stderr or ""):sub(1, 600) .. "\n```"
 				end
-				cx:render()
+				pcall(function() cx:render() end)
 			end
 		)
 	end)
@@ -510,14 +507,19 @@ local function ensure_transcript(state: any, cx: BlockCx, cols_override: number?
 	local wide = (cols_override or cx.cols or 80) >= WIDE_COLS
 	if wide then
 		local items = filtered_items(state)
-		local chosen = find_in_list(items, state.sel_key) or items[1]
+		local chosen = find_in_list(items, state.sel_key)
+		if not chosen and not state.scanning then
+			chosen = items[1]
+		end
 		if chosen then
 			local k = key_of(chosen)
-			state.sel_key = k
+			if not state.scanning or state.sel_key == nil then
+				state.sel_key = k
+			end
 			if state.detail_key ~= k or (not state.transcript_loading and state.transcript == nil) then
 				load_transcript(state, cx, chosen)
 			end
-		else
+		elseif not state.scanning then
 			state.sel_key = nil
 			state.detail_key = nil
 			state.transcript = nil
@@ -526,27 +528,40 @@ local function ensure_transcript(state: any, cx: BlockCx, cols_override: number?
 	elseif state.view_mode == "detail" then
 		local s = find_session(state, state.detail_key)
 		if not s then
-			state.view_mode = "list"
-			state.detail_key = nil
-			state.transcript = nil
-			state.transcript_loading = false
+			if not state.scanning then
+				state.view_mode = "list"
+				state.detail_key = nil
+				state.transcript = nil
+				state.transcript_loading = false
+			end
 		elseif not state.transcript_loading and state.transcript == nil then
 			load_transcript(state, cx, s)
 		end
 	end
 end
 
-local function stop_scan(state: any)
+local function stop_scan(state: any, cx: BlockCx?)
+	state.scan_seq = (state.scan_seq or 0) + 1
+	if state.scan_timer then
+		pcall(function() state.scan_timer:cancel() end)
+		state.scan_timer = nil
+	end
 	if state.scan_child then
 		pcall(function() state.scan_child:kill() end)
 		active_children[state.scan_child.pid] = nil
 		state.scan_child = nil
 	end
 	state.scanning = false
+	if cx then
+		pcall(function() cx:status(nil) end)
+	end
 end
 
 local function start_scan(state: any, cx: BlockCx)
-	stop_scan(state)
+	stop_scan(state, cx)
+	sync_kv_into_state(state)
+
+	local had_rows = #state.rows > 0
 	state.scanning = true
 	state.scan_error = nil
 	state.scan_count = 0
@@ -555,42 +570,53 @@ local function start_scan(state: any, cx: BlockCx)
 	local seen: { [string]: number } = {}
 	local stderr_lines: { string } = {}
 	local spawned_pid: number? = nil
-	local pending_render = false
-	local scan_token = (state.scan_seq or 0) + 1
-	state.scan_seq = scan_token
+	local seq = state.scan_seq
 
-	cx:status("working", { msg = "Scanning agent sessions…" })
+	pcall(function() cx:status("working", { msg = "Scanning agent sessions…" }) end)
 
 	local function flush_incoming(final: boolean)
-		if state.scan_seq ~= scan_token then return end
-		local copy = {}
-		for i = 1, #incoming do copy[i] = incoming[i] end
-		table.sort(copy, function(a, b) return (a.time or 0) > (b.time or 0) end)
-		state.rows = copy
-		state.scan_count = #copy
-		if final then
-			state.scanning = false
-			state.scan_child = nil
-			cx:status(nil)
-			local live_keys: { [string]: boolean } = {}
-			for _, s in ipairs(copy) do live_keys[key_of(s)] = true end
-			for k in pairs(state.selected) do
-				if not live_keys[k] then state.selected[k] = nil end
+		if state.unmounted or state.scan_seq ~= seq then return end
+		if not final then
+			state.scan_count = #incoming
+			if had_rows then
+				pcall(function()
+					cx:status("working", { msg = "Scanning agent sessions… (" .. tostring(#incoming) .. ")" })
+				end)
+			else
+				local copy = {}
+				for i = 1, #incoming do copy[i] = incoming[i] end
+				table.sort(copy, function(a, b) return (a.time or 0) > (b.time or 0) end)
+				state.rows = copy
 			end
-			persist_recent_cache(copy)
-			ensure_transcript(state, cx)
-		elseif #copy > 0 then
-			ensure_transcript(state, cx)
+			pcall(function() cx:render() end)
+			return
 		end
-		cx:render()
+
+		table.sort(incoming, function(a, b) return (a.time or 0) > (b.time or 0) end)
+		state.rows = incoming
+		state.scan_count = #incoming
+		state.scanning = false
+		state.scan_child = nil
+		if state.scan_timer then
+			pcall(function() state.scan_timer:cancel() end)
+			state.scan_timer = nil
+		end
+		pcall(function() cx:status(nil) end)
+		local live_keys: { [string]: boolean } = {}
+		for _, s in ipairs(incoming) do live_keys[key_of(s)] = true end
+		for k in pairs(state.selected) do
+			if not live_keys[k] then state.selected[k] = nil end
+		end
+		persist_recent_cache(incoming)
+		ensure_transcript(state, cx)
+		pcall(function() cx:render() end)
 	end
 
 	local function schedule_stream_render()
-		if pending_render then return end
-		pending_render = true
-		tern.timer(120, function()
-			pending_render = false
-			if not pane_alive(cx.pane) or state.scan_seq ~= scan_token or not state.scanning then return end
+		if state.scan_timer then return end
+		state.scan_timer = tern.timer(120, function()
+			state.scan_timer = nil
+			if state.unmounted or state.scan_seq ~= seq or not state.scanning then return end
 			flush_incoming(false)
 		end)
 	end
@@ -602,7 +628,7 @@ local function start_scan(state: any, cx: BlockCx)
 				env = { TERN_PLUGIN_DATA = DATA_DIR },
 				split = "lines",
 				stdout = function(line)
-					if not pane_alive(cx.pane) or state.scan_seq ~= scan_token then return end
+					if state.unmounted or state.scan_seq ~= seq then return end
 					if line == "" then return end
 					local okj, row = pcall(tern.json.decode, line)
 					if okj and type(row) == "table" and row.agent and row.id then
@@ -620,13 +646,13 @@ local function start_scan(state: any, cx: BlockCx)
 					end
 				end,
 				stderr = function(line)
-					if not pane_alive(cx.pane) or state.scan_seq ~= scan_token then return end
+					if state.unmounted or state.scan_seq ~= seq then return end
 					if line ~= "" and #stderr_lines < 20 then
 						stderr_lines[#stderr_lines + 1] = line
 					end
 					if line:find("warning:", 1, true) and not state.warned_sqlite then
 						state.warned_sqlite = true
-						cx:toast("info", "Agent Sessions", line:sub(1, 220))
+						pcall(function() cx:toast("info", "Agent Sessions", line:sub(1, 220)) end)
 					end
 				end,
 				exit = function(res)
@@ -637,17 +663,21 @@ local function start_scan(state: any, cx: BlockCx)
 							state.scan_child = nil
 						end
 					end
-					if not pane_alive(cx.pane) or state.scan_seq ~= scan_token then return end
-					if res.status ~= 0 and #incoming == 0 then
+					if state.unmounted or state.scan_seq ~= seq then return end
+					if res.status ~= 0 then
 						state.scanning = false
 						state.scan_child = nil
+						if state.scan_timer then
+							pcall(function() state.scan_timer:cancel() end)
+							state.scan_timer = nil
+						end
 						local err_text = trim(table.concat(stderr_lines, "\n"))
 						if err_text == "" then err_text = trim(res.stderr or "") end
 						if err_text == "" then err_text = "scan exited " .. tostring(res.status) end
 						state.scan_error = err_text:sub(1, 240)
-						cx:status(nil)
-						cx:toast("error", "Session scan failed", state.scan_error)
-						cx:render()
+						pcall(function() cx:status("error", { msg = "Scan failed: " .. state.scan_error }) end)
+						pcall(function() cx:toast("error", "Session scan failed", state.scan_error) end)
+						pcall(function() cx:render() end)
 						return
 					end
 					flush_incoming(true)
@@ -663,8 +693,8 @@ local function start_scan(state: any, cx: BlockCx)
 	else
 		state.scanning = false
 		state.scan_error = "Node.js not found: " .. tostring(child_or_err):sub(1, 200)
-		cx:status(nil)
-		cx:toast("error", "Agent Sessions: node not found", state.scan_error)
+		pcall(function() cx:status("error", { msg = state.scan_error }) end)
+		pcall(function() cx:toast("error", "Agent Sessions: node not found", state.scan_error) end)
 	end
 end
 
@@ -701,10 +731,10 @@ local function maybe_migrate_tags_db(state: any, cx: BlockCx)
 				pcall(tern.kv.set, "aliases_tags", cur_tags)
 				pcall(tern.kv.set, "hidden", cur_hidden)
 				pcall(tern.kv.set, "migrated_tags_db", true)
-				if pane_alive(cx.pane) then
+				if not state.unmounted then
 					sync_kv_into_state(state)
 					ensure_transcript(state, cx)
-					cx:render()
+					pcall(function() cx:render() end)
 				end
 			end
 		)
@@ -769,7 +799,7 @@ local function execute_delete(state: any, cx: BlockCx)
 			{ "node", DIR .. "/delete.js", "--batch" },
 			{ stdin = tern.json.encode(tern.json.array(payload)), timeout_ms = 60000 },
 			function(r)
-				local alive = pane_alive(cx.pane)
+				local alive = not state.unmounted
 				local okj, parsed = pcall(tern.json.decode, r.stdout)
 				local top_errors = (okj and type(parsed) == "table" and type(parsed.errors) == "table") and parsed.errors or {}
 				if r.status ~= 0 or not okj or type(parsed) ~= "table" or (parsed.ok == false and #(parsed.results or {}) == 0) then
@@ -1564,6 +1594,7 @@ local block_def: BlockDef<any> = {
 			detail_key = nil,
 			transcript = nil,
 			transcript_loading = false,
+			transcript_seq = 0,
 			selecting = false,
 			selected = {},
 			confirm_delete = nil,
@@ -1571,23 +1602,28 @@ local block_def: BlockDef<any> = {
 			scan_count = 0,
 			scan_error = nil,
 			scan_child = nil,
+			scan_timer = nil,
 			scan_seq = 0,
 			warned_sqlite = false,
+			unmounted = false,
 		}
 		state.query_cursor = utf16_len(state.query)
 		sync_kv_into_state(state)
 
 		local ok, cached = pcall(tern.kv.get, "recent_sessions")
-		if ok and type(cached) == "table" and #cached > 0 then
+		local has_cached = ok and type(cached) == "table" and #cached > 0
+		if has_cached then
 			state.rows = cached
 			if not state.sel_key and cached[1] then
 				state.sel_key = key_of(cached[1])
 			end
-			ensure_transcript(state, cx)
 		end
 
 		maybe_migrate_tags_db(state, cx)
 		start_scan(state, cx)
+		if has_cached then
+			ensure_transcript(state, cx)
+		end
 		return state
 	end,
 
@@ -1601,9 +1637,10 @@ local block_def: BlockDef<any> = {
 
 	view = function(state, cx)
 		local wide = (cx.cols or 80) >= WIDE_COLS
+		local today_ms, yesterday_ms, week_ms = recent_boundaries()
 		local live_map = compute_live_map(state)
 		local items, counts = filtered_items(state)
-		local entries, groups = build_entries(state, items)
+		local entries, groups = build_entries(state, items, today_ms, yesterday_ms, week_ms)
 
 		local pages = math.max(1, math.ceil(#entries / PAGE_SIZE))
 		local page = math.max(0, math.min(state.page or 0, pages - 1))
@@ -1628,7 +1665,9 @@ local block_def: BlockDef<any> = {
 					layer = layer,
 				}
 			end
-			state.view_mode = "list"
+			if not state.scanning then
+				state.view_mode = "list"
+			end
 		end
 
 		local live_count = 0
@@ -1647,7 +1686,8 @@ local block_def: BlockDef<any> = {
 			meta_spans[#meta_spans + 1] = ui.span(" · " .. tostring(hidden_count) .. " hidden", "dim")
 		end
 		if state.scanning then
-			meta_spans[#meta_spans + 1] = ui.span(" · scanning…", "accent")
+			local scan_msg = state.scan_count > 0 and (" · scanning (" .. tostring(state.scan_count) .. ")…") or " · scanning…"
+			meta_spans[#meta_spans + 1] = ui.span(scan_msg, "accent")
 		end
 
 		local group_tabs = ui.node("tabs", {
@@ -1722,7 +1762,6 @@ local block_def: BlockDef<any> = {
 		else
 			local from = page * PAGE_SIZE + 1
 			local to = math.min(#entries, from + PAGE_SIZE - 1)
-			local today_ms, yesterday_ms, week_ms = recent_boundaries()
 			if entries[from] and entries[from].row then
 				local g = group_of(state, entries[from].row, today_ms, yesterday_ms, week_ms)
 				list_kids[#list_kids + 1] = build_group_head(state, g, #(groups[g] or {}))
@@ -2123,8 +2162,9 @@ local block_def: BlockDef<any> = {
 		}
 	end,
 
-	unmount = function(state, _cx)
-		stop_scan(state)
+	unmount = function(state, cx)
+		state.unmounted = true
+		stop_scan(state, cx)
 	end,
 }
 

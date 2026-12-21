@@ -10,9 +10,11 @@ const NDJSON = args.includes('--ndjson');
 const home = process.env.USERPROFILE || process.env.HOME || os.homedir();
 const pluginDataDir = process.env.TERN_PLUGIN_DATA || '';
 const cachePath = pluginDataDir ? path.join(pluginDataDir, 'scan-cache.json') : '';
-const CACHE_VERSION = 2;
+const CACHE_VERSION = 3;
 const HEAD_BYTES = 262144;
 const TAIL_BYTES = 131072;
+const READ_BUF = Buffer.allocUnsafe(HEAD_BYTES);
+const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
 
 const out = [];
 
@@ -46,14 +48,15 @@ function headText(p, max) {
   let fd;
   try {
     fd = fs.openSync(p, 'r');
-    const buf = Buffer.alloc(max || 65536);
-    const n = fs.readSync(fd, buf, 0, buf.length, 0);
+    const len = max || 65536;
+    const buf = len <= READ_BUF.length ? READ_BUF : Buffer.allocUnsafe(len);
+    const n = fs.readSync(fd, buf, 0, len, 0);
     return buf.toString('utf8', 0, n);
   } catch { return null; }
   finally { if (fd !== undefined) try { fs.closeSync(fd); } catch {} }
 }
 
-function tailText(p, max, fileSize) {
+function tailText(p, max, fileSize, minOffset = 0) {
   let size = fileSize;
   if (size === undefined) {
     const st = stat(p);
@@ -61,12 +64,13 @@ function tailText(p, max, fileSize) {
     size = st.size;
   }
   if (size <= 0) return '';
+  const start = Math.max(minOffset, size - max);
+  const len = size - start;
+  if (len <= 0) return '';
   let fd;
   try {
     fd = fs.openSync(p, 'r');
-    const len = Math.min(max, size);
-    const start = Math.max(0, size - len);
-    const buf = Buffer.alloc(len);
+    const buf = len <= READ_BUF.length ? READ_BUF : Buffer.allocUnsafe(len);
     const n = fs.readSync(fd, buf, 0, len, start);
     const raw = buf.toString('utf8', 0, n);
     if (start > 0) {
@@ -78,36 +82,88 @@ function tailText(p, max, fileSize) {
   finally { if (fd !== undefined) try { fs.closeSync(fd); } catch {} }
 }
 
-function readFullText(p) {
-  try { return fs.readFileSync(p, 'utf8'); } catch { return null; }
+function readSliceText(p, start, end) {
+  const len = end - start;
+  if (len <= 0) return '';
+  let fd;
+  try {
+    fd = fs.openSync(p, 'r');
+    const buf = len <= READ_BUF.length ? READ_BUF : Buffer.allocUnsafe(len);
+    const n = fs.readSync(fd, buf, 0, len, start);
+    let raw = buf.toString('utf8', 0, n);
+    if (start > 0) {
+      const nl = raw.indexOf('\n');
+      raw = nl >= 0 ? raw.slice(nl + 1) : '';
+    }
+    if (raw) {
+      const lastNl = raw.lastIndexOf('\n');
+      raw = lastNl >= 0 ? raw.slice(0, lastNl) : '';
+    }
+    return raw;
+  } catch { return null; }
+  finally { if (fd !== undefined) try { fs.closeSync(fd); } catch {} }
+}
+
+function syncSleep(ms) {
+  try { Atomics.wait(SLEEP_BUF, 0, 0, ms); } catch {}
+}
+
+function sweepStaleCacheTemps(dir) {
+  const cutoff = Date.now() - 60000;
+  for (const entry of readdir(dir)) {
+    if (!entry.isFile() || !entry.name.startsWith('scan-cache.json.tmp.')) continue;
+    const p = path.join(dir, entry.name);
+    const st = stat(p);
+    if (st && st.mtimeMs < cutoff) {
+      try { fs.unlinkSync(p); } catch {}
+    }
+  }
 }
 
 function loadCache() {
-  if (!cachePath) return {};
+  if (!cachePath) return { files: {}, agy: {} };
   try {
     const raw = fs.readFileSync(cachePath, 'utf8');
     const parsed = JSON.parse(raw);
-    if (parsed && parsed.version === CACHE_VERSION && parsed.files && typeof parsed.files === 'object') {
-      return parsed.files;
+    if (
+      parsed &&
+      parsed.version === CACHE_VERSION &&
+      parsed.files && typeof parsed.files === 'object' &&
+      parsed.agy && typeof parsed.agy === 'object'
+    ) {
+      return { files: parsed.files, agy: parsed.agy };
     }
   } catch {}
-  return {};
+  return { files: {}, agy: {} };
 }
 
-function saveCache(files) {
+function saveCache(files, agy) {
   if (!cachePath) return;
+  const dir = path.dirname(cachePath);
   const tmp = cachePath + '.tmp.' + process.pid + '.' + Date.now();
+  let renamed = false;
   try {
-    fs.mkdirSync(path.dirname(cachePath), { recursive: true });
-    fs.writeFileSync(tmp, JSON.stringify({ version: CACHE_VERSION, files }));
-    try {
-      fs.renameSync(tmp, cachePath);
-    } catch {
-      try { fs.unlinkSync(tmp); } catch {}
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(tmp, JSON.stringify({ version: CACHE_VERSION, files, agy }));
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      try {
+        fs.renameSync(tmp, cachePath);
+        renamed = true;
+        break;
+      } catch (err) {
+        const code = err && err.code;
+        if ((code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') && attempt < 4) {
+          syncSleep(15 * attempt);
+          continue;
+        }
+        break;
+      }
     }
-  } catch {
+  } catch {}
+  if (!renamed) {
     try { fs.unlinkSync(tmp); } catch {}
   }
+  sweepStaleCacheTemps(dir);
 }
 
 function contentText(c, sep) {
@@ -136,6 +192,7 @@ function titleFrom(text) {
 function ompReadLines(text, acc) {
   for (const line of text.split('\n')) {
     if (!line) continue;
+    if (!line.includes('"title"') && !line.includes('"session"') && (acc.firstUser || !line.includes('"user"'))) continue;
     let o; try { o = JSON.parse(line); } catch { continue; }
     if (o.type === 'title' && o.title) {
       const t = clean(o.title);
@@ -160,35 +217,37 @@ function ompReadLines(text, acc) {
 function ompMeta(p, size) {
   const head = headText(p, HEAD_BYTES);
   if (head === null) return null;
-  const acc = { id: '', cwd: '', explicitTitle: '', firstUser: '' };
-  ompReadLines(head, acc);
+  const headAcc = { id: '', cwd: '', explicitTitle: '', firstUser: '' };
+  ompReadLines(head, headAcc);
+  const tailAcc = { id: '', cwd: '', explicitTitle: '', firstUser: '' };
   if (size > HEAD_BYTES) {
-    const tail = tailText(p, TAIL_BYTES, size);
+    const tail = tailText(p, TAIL_BYTES, size, HEAD_BYTES);
     if (tail === null) return null;
-    ompReadLines(tail, acc);
+    ompReadLines(tail, tailAcc);
   }
-  if (size > HEAD_BYTES && size <= 2 * 1024 * 1024 && (!acc.id || !acc.cwd || !acc.explicitTitle)) {
-    const full = readFullText(p);
-    if (full === null) return null;
-    if (!acc.id || !acc.cwd || !acc.firstUser) {
-      const fullAcc = { id: '', cwd: '', explicitTitle: '', firstUser: '' };
-      ompReadLines(full, fullAcc);
-      acc.id = fullAcc.id || acc.id;
-      acc.cwd = fullAcc.cwd || acc.cwd;
-      acc.explicitTitle = fullAcc.explicitTitle || acc.explicitTitle;
-      acc.firstUser = fullAcc.firstUser || acc.firstUser;
-    } else if (full.includes('"title"')) {
-      const titleAcc = { id: acc.id, cwd: acc.cwd, explicitTitle: '', firstUser: acc.firstUser };
-      for (const line of full.split('\n')) {
-        if (line && line.includes('"title"')) ompReadLines(line, titleAcc);
-      }
-      acc.explicitTitle = titleAcc.explicitTitle || acc.explicitTitle;
+  const midAcc = { id: '', cwd: '', explicitTitle: '', firstUser: '' };
+  const hasId = !!(tailAcc.id || headAcc.id);
+  const hasCwd = !!(tailAcc.cwd || headAcc.cwd);
+  const hasTitle = !!(tailAcc.explicitTitle || headAcc.explicitTitle);
+  const hasFirstUser = !!(headAcc.firstUser || tailAcc.firstUser);
+  if (size > HEAD_BYTES + TAIL_BYTES && size <= 2 * 1024 * 1024 && (!hasId || !hasCwd || !hasTitle)) {
+    const mid = readSliceText(p, HEAD_BYTES, size - TAIL_BYTES);
+    if (mid === null) return null;
+    if (!hasId || !hasCwd || !hasFirstUser) {
+      ompReadLines(mid, midAcc);
+    } else if (mid.includes('"title"')) {
+      midAcc.firstUser = headAcc.firstUser || tailAcc.firstUser;
+      ompReadLines(mid, midAcc);
     }
   }
+  const id = tailAcc.id || midAcc.id || headAcc.id;
+  const cwd = tailAcc.cwd || midAcc.cwd || headAcc.cwd;
+  const explicitTitle = tailAcc.explicitTitle || midAcc.explicitTitle || headAcc.explicitTitle;
+  const firstUser = headAcc.firstUser || midAcc.firstUser || tailAcc.firstUser;
   return {
-    id: acc.id,
-    cwd: normalizeCwd(acc.cwd),
-    title: acc.explicitTitle || acc.firstUser || '',
+    id,
+    cwd: normalizeCwd(cwd),
+    title: explicitTitle || firstUser || '',
   };
 }
 
@@ -201,6 +260,7 @@ function carlyUserText(t) {
 function carlyReadLines(text, acc) {
   for (const line of text.split('\n')) {
     if (!line) continue;
+    if (!line.includes('"title"') && !line.includes('"session"') && (acc.firstUser || !line.includes('"user"'))) continue;
     let o; try { o = JSON.parse(line); } catch { continue; }
     if (o.type === 'title' && o.title) {
       const t = clean(o.title);
@@ -222,35 +282,37 @@ function carlyReadLines(text, acc) {
 function carlyMeta(p, size) {
   const head = headText(p, HEAD_BYTES);
   if (head === null) return null;
-  const acc = { id: '', cwd: '', explicitTitle: '', firstUser: '' };
-  carlyReadLines(head, acc);
+  const headAcc = { id: '', cwd: '', explicitTitle: '', firstUser: '' };
+  carlyReadLines(head, headAcc);
+  const tailAcc = { id: '', cwd: '', explicitTitle: '', firstUser: '' };
   if (size > HEAD_BYTES) {
-    const tail = tailText(p, TAIL_BYTES, size);
+    const tail = tailText(p, TAIL_BYTES, size, HEAD_BYTES);
     if (tail === null) return null;
-    carlyReadLines(tail, acc);
+    carlyReadLines(tail, tailAcc);
   }
-  if (size > HEAD_BYTES && size <= 2 * 1024 * 1024 && (!acc.id || !acc.cwd || !acc.explicitTitle)) {
-    const full = readFullText(p);
-    if (full === null) return null;
-    if (!acc.id || !acc.cwd || !acc.firstUser) {
-      const fullAcc = { id: '', cwd: '', explicitTitle: '', firstUser: '' };
-      carlyReadLines(full, fullAcc);
-      acc.id = fullAcc.id || acc.id;
-      acc.cwd = fullAcc.cwd || acc.cwd;
-      acc.explicitTitle = fullAcc.explicitTitle || acc.explicitTitle;
-      acc.firstUser = fullAcc.firstUser || acc.firstUser;
-    } else if (full.includes('"title"')) {
-      const titleAcc = { id: acc.id, cwd: acc.cwd, explicitTitle: '', firstUser: acc.firstUser };
-      for (const line of full.split('\n')) {
-        if (line && line.includes('"title"')) carlyReadLines(line, titleAcc);
-      }
-      acc.explicitTitle = titleAcc.explicitTitle || acc.explicitTitle;
+  const midAcc = { id: '', cwd: '', explicitTitle: '', firstUser: '' };
+  const hasId = !!(tailAcc.id || headAcc.id);
+  const hasCwd = !!(tailAcc.cwd || headAcc.cwd);
+  const hasTitle = !!(tailAcc.explicitTitle || headAcc.explicitTitle);
+  const hasFirstUser = !!(headAcc.firstUser || tailAcc.firstUser);
+  if (size > HEAD_BYTES + TAIL_BYTES && size <= 2 * 1024 * 1024 && (!hasId || !hasCwd || !hasTitle)) {
+    const mid = readSliceText(p, HEAD_BYTES, size - TAIL_BYTES);
+    if (mid === null) return null;
+    if (!hasId || !hasCwd || !hasFirstUser) {
+      carlyReadLines(mid, midAcc);
+    } else if (mid.includes('"title"')) {
+      midAcc.firstUser = headAcc.firstUser || tailAcc.firstUser;
+      carlyReadLines(mid, midAcc);
     }
   }
+  const id = tailAcc.id || midAcc.id || headAcc.id;
+  const cwd = tailAcc.cwd || midAcc.cwd || headAcc.cwd;
+  const explicitTitle = tailAcc.explicitTitle || midAcc.explicitTitle || headAcc.explicitTitle;
+  const firstUser = headAcc.firstUser || midAcc.firstUser || tailAcc.firstUser;
   return {
-    id: acc.id,
-    cwd: normalizeCwd(acc.cwd),
-    title: acc.explicitTitle || acc.firstUser || '',
+    id,
+    cwd: normalizeCwd(cwd),
+    title: explicitTitle || firstUser || '',
   };
 }
 
@@ -267,6 +329,14 @@ function carlySessionsDir() {
 function claudeReadLines(text, acc) {
   for (const line of text.split('\n')) {
     if (!line) continue;
+    if (
+      !line.includes('"custom-title"') &&
+      !line.includes('"ai-title"') &&
+      !line.includes('"summary"') &&
+      !line.includes('"title"') &&
+      (acc.cwd || !line.includes('"cwd"')) &&
+      (acc.firstUser || !line.includes('"user"'))
+    ) continue;
     let o; try { o = JSON.parse(line); } catch { continue; }
     if (!acc.cwd && typeof o.cwd === 'string' && o.cwd) acc.cwd = o.cwd;
     if ((o.type === 'custom-title' || o.type === 'title') && typeof (o.customTitle || o.title) === 'string') {
@@ -288,45 +358,49 @@ function claudeReadLines(text, acc) {
 function claudeMeta(p, size) {
   const head = headText(p, HEAD_BYTES);
   if (head === null) return null;
-  const acc = { cwd: '', customTitle: '', aiTitle: '', summary: '', firstUser: '' };
-  claudeReadLines(head, acc);
+  const headAcc = { cwd: '', customTitle: '', aiTitle: '', summary: '', firstUser: '' };
+  claudeReadLines(head, headAcc);
+  const tailAcc = { cwd: '', customTitle: '', aiTitle: '', summary: '', firstUser: '' };
   if (size > HEAD_BYTES) {
-    const tail = tailText(p, TAIL_BYTES, size);
+    const tail = tailText(p, TAIL_BYTES, size, HEAD_BYTES);
     if (tail === null) return null;
-    claudeReadLines(tail, acc);
+    claudeReadLines(tail, tailAcc);
   }
-  if (size > HEAD_BYTES && size <= 2 * 1024 * 1024 && (!acc.cwd || (!acc.customTitle && !acc.aiTitle))) {
-    const full = readFullText(p);
-    if (full === null) return null;
-    if (!acc.cwd || !acc.firstUser) {
-      const fullAcc = { cwd: '', customTitle: '', aiTitle: '', summary: '', firstUser: '' };
-      claudeReadLines(full, fullAcc);
-      acc.cwd = fullAcc.cwd || acc.cwd;
-      acc.customTitle = fullAcc.customTitle || acc.customTitle;
-      acc.aiTitle = fullAcc.aiTitle || acc.aiTitle;
-      acc.summary = fullAcc.summary || acc.summary;
-      acc.firstUser = fullAcc.firstUser || acc.firstUser;
-    } else if (full.includes('"custom-title"') || full.includes('"ai-title"') || full.includes('"summary"') || full.includes('"title"')) {
-      const titleAcc = { cwd: acc.cwd, customTitle: '', aiTitle: '', summary: '', firstUser: acc.firstUser };
-      for (const line of full.split('\n')) {
-        if (!line) continue;
-        if (!line.includes('"custom-title"') && !line.includes('"ai-title"') && !line.includes('"summary"') && !line.includes('"title"')) continue;
-        claudeReadLines(line, titleAcc);
-      }
-      acc.customTitle = titleAcc.customTitle || acc.customTitle;
-      acc.aiTitle = titleAcc.aiTitle || acc.aiTitle;
-      acc.summary = titleAcc.summary || acc.summary;
+  const midAcc = { cwd: '', customTitle: '', aiTitle: '', summary: '', firstUser: '' };
+  const hasCwd = !!(headAcc.cwd || tailAcc.cwd);
+  const hasExplicit = !!(tailAcc.customTitle || headAcc.customTitle || tailAcc.aiTitle || headAcc.aiTitle);
+  const hasFirstUser = !!(headAcc.firstUser || tailAcc.firstUser);
+  if (size > HEAD_BYTES + TAIL_BYTES && size <= 2 * 1024 * 1024 && (!hasCwd || !hasExplicit)) {
+    const mid = readSliceText(p, HEAD_BYTES, size - TAIL_BYTES);
+    if (mid === null) return null;
+    if (!hasCwd || !hasFirstUser) {
+      claudeReadLines(mid, midAcc);
+    } else if (mid.includes('"custom-title"') || mid.includes('"ai-title"') || mid.includes('"summary"') || mid.includes('"title"')) {
+      midAcc.cwd = headAcc.cwd || tailAcc.cwd;
+      midAcc.firstUser = headAcc.firstUser || tailAcc.firstUser;
+      claudeReadLines(mid, midAcc);
     }
   }
+  const cwd = headAcc.cwd || midAcc.cwd || tailAcc.cwd;
+  const customTitle = tailAcc.customTitle || midAcc.customTitle || headAcc.customTitle;
+  const aiTitle = tailAcc.aiTitle || midAcc.aiTitle || headAcc.aiTitle;
+  const summary = tailAcc.summary || midAcc.summary || headAcc.summary;
+  const firstUser = headAcc.firstUser || midAcc.firstUser || tailAcc.firstUser;
   return {
-    cwd: normalizeCwd(acc.cwd),
-    title: acc.customTitle || acc.aiTitle || acc.summary || acc.firstUser || '',
+    cwd: normalizeCwd(cwd),
+    title: customTitle || aiTitle || summary || firstUser || '',
   };
 }
 
 function piReadLines(text, acc) {
   for (const line of text.split('\n')) {
     if (!line) continue;
+    if (
+      !line.includes('"title"') &&
+      !line.includes('"session_info"') &&
+      !line.includes('"session"') &&
+      (acc.firstUser || !line.includes('"user"'))
+    ) continue;
     let o; try { o = JSON.parse(line); } catch { continue; }
     if (o.type === 'title' && o.title) {
       const t = clean(o.title);
@@ -347,35 +421,37 @@ function piReadLines(text, acc) {
 function piMeta(p, size) {
   const head = headText(p, HEAD_BYTES);
   if (head === null) return null;
-  const acc = { id: '', cwd: '', explicitTitle: '', firstUser: '' };
-  piReadLines(head, acc);
+  const headAcc = { id: '', cwd: '', explicitTitle: '', firstUser: '' };
+  piReadLines(head, headAcc);
+  const tailAcc = { id: '', cwd: '', explicitTitle: '', firstUser: '' };
   if (size > HEAD_BYTES) {
-    const tail = tailText(p, TAIL_BYTES, size);
+    const tail = tailText(p, TAIL_BYTES, size, HEAD_BYTES);
     if (tail === null) return null;
-    piReadLines(tail, acc);
+    piReadLines(tail, tailAcc);
   }
-  if (size > HEAD_BYTES && size <= 2 * 1024 * 1024 && (!acc.id || !acc.cwd || !acc.explicitTitle)) {
-    const full = readFullText(p);
-    if (full === null) return null;
-    if (!acc.id || !acc.cwd || !acc.firstUser) {
-      const fullAcc = { id: '', cwd: '', explicitTitle: '', firstUser: '' };
-      piReadLines(full, fullAcc);
-      acc.id = fullAcc.id || acc.id;
-      acc.cwd = fullAcc.cwd || acc.cwd;
-      acc.explicitTitle = fullAcc.explicitTitle || acc.explicitTitle;
-      acc.firstUser = fullAcc.firstUser || acc.firstUser;
-    } else if (full.includes('"title"') || full.includes('"session_info"')) {
-      const titleAcc = { id: acc.id, cwd: acc.cwd, explicitTitle: '', firstUser: acc.firstUser };
-      for (const line of full.split('\n')) {
-        if (line && (line.includes('"title"') || line.includes('"session_info"'))) piReadLines(line, titleAcc);
-      }
-      acc.explicitTitle = titleAcc.explicitTitle || acc.explicitTitle;
+  const midAcc = { id: '', cwd: '', explicitTitle: '', firstUser: '' };
+  const hasId = !!(tailAcc.id || headAcc.id);
+  const hasCwd = !!(tailAcc.cwd || headAcc.cwd);
+  const hasTitle = !!(tailAcc.explicitTitle || headAcc.explicitTitle);
+  const hasFirstUser = !!(headAcc.firstUser || tailAcc.firstUser);
+  if (size > HEAD_BYTES + TAIL_BYTES && size <= 2 * 1024 * 1024 && (!hasId || !hasCwd || !hasTitle)) {
+    const mid = readSliceText(p, HEAD_BYTES, size - TAIL_BYTES);
+    if (mid === null) return null;
+    if (!hasId || !hasCwd || !hasFirstUser) {
+      piReadLines(mid, midAcc);
+    } else if (mid.includes('"title"') || mid.includes('"session_info"')) {
+      midAcc.firstUser = headAcc.firstUser || tailAcc.firstUser;
+      piReadLines(mid, midAcc);
     }
   }
+  const id = tailAcc.id || midAcc.id || headAcc.id;
+  const cwd = tailAcc.cwd || midAcc.cwd || headAcc.cwd;
+  const explicitTitle = tailAcc.explicitTitle || midAcc.explicitTitle || headAcc.explicitTitle;
+  const firstUser = headAcc.firstUser || midAcc.firstUser || tailAcc.firstUser;
   return {
-    id: acc.id,
-    cwd: normalizeCwd(acc.cwd),
-    title: acc.explicitTitle || acc.firstUser || '',
+    id,
+    cwd: normalizeCwd(cwd),
+    title: explicitTitle || firstUser || '',
   };
 }
 
@@ -439,6 +515,7 @@ function agyFirstUser(brain) {
     const head = headText(f, HEAD_BYTES);
     if (!head) continue;
     for (const line of head.split('\n')) {
+      if (!line || !line.includes('USER_INPUT')) continue;
       let o; try { o = JSON.parse(line); } catch { continue; }
       if (o.type === 'USER_INPUT') {
         const t = clean(stripMeta(o.content));
@@ -458,7 +535,7 @@ function loadAgyHistoryWorkspaces() {
     const tail = tailText(h, 1024 * 1024);
     if (!tail) continue;
     for (const line of tail.split('\n')) {
-      if (!line) continue;
+      if (!line || !line.includes('conversationId') || !line.includes('workspace')) continue;
       let o; try { o = JSON.parse(line); } catch { continue; }
       if (o.conversationId && o.workspace) {
         map.set(o.conversationId, normalizeCwd(o.workspace));
@@ -466,6 +543,12 @@ function loadAgyHistoryWorkspaces() {
     }
   }
   return map;
+}
+
+let agyWorkspaceByConversationId = null;
+function getAgyHistoryWorkspaces() {
+  if (!agyWorkspaceByConversationId) agyWorkspaceByConversationId = loadAgyHistoryWorkspaces();
+  return agyWorkspaceByConversationId;
 }
 
 function emit(row) {
@@ -477,18 +560,27 @@ function emit(row) {
 }
 
 const prevCache = loadCache();
-const nextCache = {};
+const prevFiles = prevCache.files;
+const prevAgy = prevCache.agy;
+const prevFileCount = Object.keys(prevFiles).length;
+const prevAgyCount = Object.keys(prevAgy).length;
+const nextFiles = {};
+const nextAgy = {};
+let nextFileCount = 0;
+let nextAgyCount = 0;
 let cacheDirty = false;
 
 function cachedMeta(filePath, st, parseFn) {
-  const prev = prevCache[filePath];
+  const prev = prevFiles[filePath];
   if (prev && prev.mtimeMs === st.mtimeMs && prev.size === st.size && prev.meta) {
-    nextCache[filePath] = prev;
+    if (!Object.prototype.hasOwnProperty.call(nextFiles, filePath)) nextFileCount++;
+    nextFiles[filePath] = prev;
     return prev.meta;
   }
   const meta = parseFn(filePath, st.size);
   if (!meta) return null;
-  nextCache[filePath] = { mtimeMs: st.mtimeMs, size: st.size, meta };
+  if (!Object.prototype.hasOwnProperty.call(nextFiles, filePath)) nextFileCount++;
+  nextFiles[filePath] = { mtimeMs: st.mtimeMs, size: st.size, meta };
   cacheDirty = true;
   return meta;
 }
@@ -509,7 +601,7 @@ for (const proj of readdir(claudeBase)) {
       agent: 'claude',
       id: f.name.slice(0, -6),
       title,
-      cwd: normalizeCwd(m.cwd),
+      cwd: m.cwd,
       path: p,
       time: st.mtimeMs,
       preview: title,
@@ -532,7 +624,7 @@ for (const proj of readdir(piBase)) {
       agent: 'pi',
       id: m.id || f.name.replace(/^.*_/, '').replace(/\.jsonl$/, ''),
       title: m.title || '',
-      cwd: normalizeCwd(m.cwd),
+      cwd: m.cwd,
       path: p,
       time: st.mtimeMs,
       preview: m.title || '',
@@ -555,7 +647,7 @@ for (const proj of readdir(ompBase)) {
       agent: 'omp',
       id: m.id,
       title: m.title || '',
-      cwd: normalizeCwd(m.cwd),
+      cwd: m.cwd,
       path: p,
       time: st.mtimeMs,
       preview: m.title || '',
@@ -577,15 +669,13 @@ if (carlyBase) {
       agent: 'carly',
       id,
       title: m.title || '',
-      cwd: normalizeCwd(m.cwd),
+      cwd: m.cwd,
       path: p,
       time: st.mtimeMs,
       preview: m.title || '',
     });
   }
 }
-
-const agyWorkspaceByConversationId = loadAgyHistoryWorkspaces();
 
 let sqlite = null;
 try { sqlite = require('node:sqlite'); }
@@ -611,23 +701,58 @@ if (sqlite) {
       const id = r.conversation_id;
       if (!id || !/^[A-Za-z0-9._-]+$/.test(id)) continue;
       const brain = path.join(root, 'brain', id);
-      const hasTranscript = fs.existsSync(path.join(brain, '.system_generated'));
-      const time = parseTime(r.last_modified_time);
+      const akey = root + '|' + id;
+      const lastMod = r.last_modified_time ?? '';
+      const rawTitle = r.title || '';
+      const rawPreview = r.preview || '';
+      const rawWorkspace = r.workspace_uris || '';
+      const cached = prevAgy[akey];
+      let hasTranscript, firstUser, cwd;
+      if (
+        cached &&
+        cached.lastModified === lastMod &&
+        cached.rawTitle === rawTitle &&
+        cached.rawPreview === rawPreview &&
+        cached.rawWorkspace === rawWorkspace
+      ) {
+        hasTranscript = cached.hasTranscript;
+        firstUser = cached.firstUser;
+        cwd = cached.cwd;
+        if (!Object.prototype.hasOwnProperty.call(nextAgy, akey)) nextAgyCount++;
+        nextAgy[akey] = cached;
+      } else {
+        hasTranscript = fs.existsSync(path.join(brain, '.system_generated'));
+        const cleanTitle = clean(rawTitle) || clean(rawPreview);
+        firstUser = (!cleanTitle && hasTranscript) ? agyFirstUser(brain) : '';
+        let rawCwd = firstWorkspace(rawWorkspace);
+        if (!rawCwd) rawCwd = getAgyHistoryWorkspaces().get(id) || '';
+        cwd = normalizeCwd(rawCwd);
+        if (!Object.prototype.hasOwnProperty.call(nextAgy, akey)) nextAgyCount++;
+        nextAgy[akey] = {
+          lastModified: lastMod,
+          rawTitle,
+          rawPreview,
+          rawWorkspace,
+          hasTranscript,
+          firstUser,
+          cwd,
+        };
+        cacheDirty = true;
+      }
+      const time = parseTime(lastMod);
       const prev = seen.get(id);
       if (prev) {
         if (prev.hasTranscript && !hasTranscript) continue;
         if (prev.hasTranscript === hasTranscript && prev.time >= time) continue;
       }
-      let title = clean(r.title) || clean(r.preview);
-      if (!title && hasTranscript) title = agyFirstUser(brain);
-      let cwd = firstWorkspace(r.workspace_uris);
-      if (!cwd) cwd = agyWorkspaceByConversationId.get(id) || '';
+      const cleanPreview = clean(rawPreview);
+      const title = clean(rawTitle) || cleanPreview || firstUser;
       seen.set(id, {
         agent: 'antigravity',
         id,
         title: title || (hasTranscript ? '(untitled)' : '(no transcript)'),
-        preview: clean(r.preview),
-        cwd: normalizeCwd(cwd),
+        preview: cleanPreview,
+        cwd,
         path: brain,
         time,
         project: r.project_id || '',
@@ -641,8 +766,11 @@ if (sqlite) {
   }
 }
 
-if (cachePath && (cacheDirty || Object.keys(prevCache).length !== Object.keys(nextCache).length)) {
-  saveCache(nextCache);
+if (
+  cachePath &&
+  (cacheDirty || prevFileCount !== nextFileCount || (sqlite && prevAgyCount !== nextAgyCount))
+) {
+  saveCache(nextFiles, sqlite ? nextAgy : prevAgy);
 }
 
 if (!NDJSON) {
