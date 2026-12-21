@@ -12,6 +12,7 @@ local SEARCH_CARD_CAP = 40
 local SEARCH_ROW_CLAMP = 8
 local MENU_MAX_ITEMS = 64
 local PICK_MAX_DIRS = 200
+local JUMP_PARENT_CAP = 5
 local SCAN_TIMEOUT_MS = 30000
 local FILEOP_TIMEOUT_MS = 15000
 local PREVIEW_CACHE_CAP = 32
@@ -226,6 +227,12 @@ type DirSummary = {
 	dirtyCount: number,
 }
 
+type ParentDirEntry = {
+	path: string,
+	name: string,
+	up: number,
+}
+
 type Snapshot = {
 	root: string,
 	rootName: string,
@@ -393,6 +400,49 @@ local function basename_of(p: string?): string
 	local clean = p:gsub("\\", "/"):gsub("/+$", "")
 	if clean == "" then return "/" end
 	return clean:match("[^/]+$") or clean
+end
+
+local function parent_abs_dir(abs_path: string): string?
+	local norm = normalize_root(abs_path)
+	if norm == "" or norm == "/" or norm:match("^[a-zA-Z]:/?$") then
+		return nil
+	end
+	if norm:match("^//[^/]+/[^/]+$") or norm:match("^//[^/]+$") then
+		return nil
+	end
+	local head = norm:match("^(.*)/[^/]+$")
+	if head == nil then
+		return nil
+	end
+	if head == "" then
+		return "/"
+	end
+	if head:match("^[a-zA-Z]:$") then
+		return head .. "/"
+	end
+	return head
+end
+
+local function collect_parent_dirs(root: string, cap: number): { ParentDirEntry }
+	local out: { ParentDirEntry } = {}
+	local cur = normalize_root(root)
+	if cur == "" or cap <= 0 then
+		return out
+	end
+	for up = 1, cap do
+		local p = parent_abs_dir(cur)
+		if not p or p == cur then
+			break
+		end
+		local name = if p == "/" or p:match("^[a-zA-Z]:/$") then p else basename_of(p)
+		out[#out + 1] = {
+			path = p,
+			name = name,
+			up = up,
+		}
+		cur = p
+	end
+	return out
 end
 
 local function format_bytes(n: number?): string
@@ -2296,14 +2346,25 @@ local function select_dirs_for_link_cap(dirs: { DirSummary }, current_path: stri
 	return capped
 end
 
+local function trigger_prompt_root(state: any, cx: BlockCx)
+	cx:open(encode_link("prompt_root", {
+		block_pane = cx.pane,
+		root = state.root,
+	}))
+end
+
 local function trigger_pick_folder(state: any, cx: BlockCx)
-	if not state.snapshot then return end
-	local picked = select_dirs_for_link_cap(state.snapshot.dirs, state.drill_path)
+	if not state.snapshot and state.root == "" then return end
+	local snap = state.snapshot
+	local picked = if snap then select_dirs_for_link_cap(snap.dirs, state.drill_path) else {}
+	local root_name = if snap and snap.rootName ~= "" then snap.rootName else basename_of(state.root)
+	local parents = collect_parent_dirs(state.root, JUMP_PARENT_CAP)
 	cx:open(encode_link("pick_folder", {
 		block_pane = cx.pane,
-		root_name = state.snapshot.rootName,
+		root_name = root_name,
 		current = state.drill_path,
 		dirs = tern.json.array(picked),
+		parents = tern.json.array(parents),
 	}))
 end
 
@@ -3160,9 +3221,10 @@ local function build_topbar(state: any): Node
 		ui.node("icon", { key = "repo-ico", name = "layers", tone = "accent" }),
 		ui.button(root_name, {
 			key = "root-btn",
+			keys = { "o" },
 			size = "sm",
 			variant = "quiet",
-			title = state.root .. " (click to change root directory)",
+			title = state.root .. " (click or press o to change root directory)",
 			actions = { click = "prompt-root" },
 		}),
 		ui.badge(pluralize(total_files, "file"), "neutral"),
@@ -3179,7 +3241,7 @@ local function build_topbar(state: any): Node
 			keys = { "g" },
 			size = "sm",
 			variant = "quiet",
-			disabled = snap == nil,
+			disabled = snap == nil and state.root == "",
 			title = "Jump to folder (g)",
 			actions = { click = "jump-folder" },
 		}),
@@ -3812,6 +3874,7 @@ local function build_dock(state: any): Node
 		ui.span("j/k", "key"), ui.span(" move · ", "muted"),
 		ui.span("↵", "key"), ui.span(" open · ", "muted"),
 		ui.span("space", "key"), ui.span(" glimpse · ", "muted"),
+		ui.span("o", "key"), ui.span(" root · ", "muted"),
 		ui.span("g", "key"), ui.span(" jump · ", "muted"),
 		ui.span("c", "key"), ui.span(" compact · ", "muted"),
 		ui.span("f2", "key"), ui.span(" rename · ", "muted"),
@@ -4305,6 +4368,9 @@ local block_def: BlockDef<any> = {
 				return true
 			end
 			return false
+		elseif k.name == "o" and no_mod then
+			trigger_prompt_root(state, cx)
+			return true
 		elseif k.name == "g" and no_mod then
 			trigger_pick_folder(state, cx)
 			return true
@@ -4567,10 +4633,7 @@ local block_def: BlockDef<any> = {
 			trigger_pick_folder(state, cx)
 			return
 		elseif act == "prompt-root" then
-			cx:open(encode_link("prompt_root", {
-				block_pane = cx.pane,
-				root = state.root,
-			}))
+			trigger_prompt_root(state, cx)
 			return
 		elseif act == "set-root" and val ~= "" then
 			local norm = normalize_root(val)

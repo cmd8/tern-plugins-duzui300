@@ -595,31 +595,52 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 		end)
 	elseif op == "pick_folder" then
 		local dirs = if type(data.dirs) == "table" then data.dirs else {}
+		local parents = if type(data.parents) == "table" then data.parents else {}
 		local root_name = trim(data.root_name)
 		if root_name == "" then
 			root_name = "root"
 		end
 		local current = if type(data.current) == "string" then data.current else nil
 		local items: { PickItem } = {}
+		local function append_dir_item(entry: any)
+			local dpath = entry.path
+			local label = if dpath == "" then (root_name .. " (root)") else dpath
+			local parts: { string } = {}
+			if type(entry.totalFiles) == "number" then
+				local unit = if entry.totalFiles == 1 then "file" else "files"
+				parts[#parts + 1] = tostring(entry.totalFiles) .. " " .. unit
+			end
+			if type(entry.dirtyCount) == "number" and entry.dirtyCount > 0 then
+				parts[#parts + 1] = tostring(entry.dirtyCount) .. " changed"
+			end
+			items[#items + 1] = {
+				id = dpath,
+				label = label,
+				detail = if #parts > 0 then table.concat(parts, " · ") else nil,
+				icon = "folder",
+				current = if current ~= nil then dpath == current else nil,
+			}
+		end
 		for _, entry in ipairs(dirs) do
-			if type(entry) == "table" and type(entry.path) == "string" then
-				local dpath = entry.path
-				local label = if dpath == "" then (root_name .. " (root)") else dpath
-				local parts: { string } = {}
-				if type(entry.totalFiles) == "number" then
-					local unit = if entry.totalFiles == 1 then "file" else "files"
-					parts[#parts + 1] = tostring(entry.totalFiles) .. " " .. unit
-				end
-				if type(entry.dirtyCount) == "number" and entry.dirtyCount > 0 then
-					parts[#parts + 1] = tostring(entry.dirtyCount) .. " changed"
-				end
+			if type(entry) == "table" and entry.path == "" then
+				append_dir_item(entry)
+			end
+		end
+		for _, p in ipairs(parents) do
+			if type(p) == "table" and type(p.path) == "string" and p.path ~= "" then
+				local up = if type(p.up) == "number" and p.up >= 1 then math.floor(p.up) else 1
+				local pname = if type(p.name) == "string" and p.name ~= "" then p.name else p.path
 				items[#items + 1] = {
-					id = dpath,
-					label = label,
-					detail = if #parts > 0 then table.concat(parts, " · ") else nil,
-					icon = "folder",
-					current = if current ~= nil then dpath == current else nil,
+					id = "__root__:" .. p.path,
+					label = string.rep("../", up):sub(1, -2) .. "  " .. pname,
+					detail = "Parent folder · " .. p.path,
+					icon = "arrow-left",
 				}
+			end
+		end
+		for _, entry in ipairs(dirs) do
+			if type(entry) == "table" and type(entry.path) == "string" and entry.path ~= "" then
+				append_dir_item(entry)
 			end
 		end
 		if #items == 0 then
@@ -636,7 +657,11 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 				return
 			end
 			local picked_id = if type(picked.id) == "string" then picked.id else ""
-			send_block_action(cx2, pane_id, "drill-to", picked_id)
+			if picked_id:sub(1, 9) == "__root__:" then
+				send_block_action(cx2, pane_id, "set-root", picked_id:sub(10))
+			else
+				send_block_action(cx2, pane_id, "drill-to", picked_id)
+			end
 		end)
 	elseif op == "prompt_root" then
 		local current_root = if type(data.root) == "string" then data.root else ""

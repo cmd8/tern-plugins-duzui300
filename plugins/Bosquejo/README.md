@@ -19,7 +19,7 @@ Bosquejo is a spatial directory explorer block for Tern. It projects local folde
 - **Built-in Settings menu.** Click **Settings** in the top-right bar to switch sort mode, sort order, **Compact overview**, **Show hidden files**, **Background style**, and **Preview drawer** style from one place.
 - **Sibling-jump breadcrumbs.** Click any segment in the breadcrumb bar to climb back up, or open its menu to switch directly to a sibling folder.
 - **Native instant preview.** Selecting a file loads its preview in the right pane (or in a slide-over drawer on narrow panes) using Tern's native code, Markdown, media, and Git diff renderers. Code and Markdown Raw previews display inline Git gutter marks for added, modified, and deleted lines, and tracked diffs compare against `HEAD` to combine staged and unstaged changes.
-- **Fuzzy folder jump.** Press `g` or click **Jump** to open Tern's fuzzy folder picker (`cx:pick`) and jump to any directory in the scanned tree.
+- **Fuzzy folder jump.** Press `g` or click **Jump** to open Tern's fuzzy folder picker (`cx:pick`) and jump to any directory in the scanned tree, or climb directly to ancestor parent folders above the current root without typing a path.
 - **Safe rename and delete.** Rename validates target names inside the root directory, and delete requires a two-step confirmation overlay.
 - **Silent auto-refresh.** Bosquejo quietly rescans when a pane gains focus, a shell command finishes, or an agent turn finishes, updating only when files or Git status change. Press `r` at any time for a manual rescan.
 
@@ -60,7 +60,8 @@ Customize Bosquejo's surface and preview drawer live from the top-right **Settin
 | `j` / `k` or `↑` / `↓` | Move selection across visible files and update the live preview |
 | `Enter` | Open the selected file beside in Tern |
 | `Space` | Open the selected file in Tern's native glimpse preview |
-| `g` | Open the fuzzy folder jump picker (`cx:pick`) |
+| `o` | Open or change the root folder |
+| `g` | Open the fuzzy folder jump picker (`cx:pick`), including parent folders above the current root |
 | `c` | Toggle global Compact card overview mode |
 | `/` | Focus the search filter (auto-flattens matching files across folders) |
 | `Backspace` | Drill up one directory level |
