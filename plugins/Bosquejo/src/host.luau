@@ -24,6 +24,61 @@ local MAX_DIFF_MARKS = 500
 local GIT_DIFF_TIMEOUT_MS = 3000
 local MAX_GIT_DIFF_BUFFER = 2 * 1024 * 1024
 
+local KV_APPEARANCE_KEY = "appearance"
+local KV_MANUAL_ORDER_KEY = "manual_order"
+local DEFAULT_SORT_BY = "git"
+local DEFAULT_SORT_DIR = "desc"
+local DEFAULT_BG_STYLE = "theme"
+local DEFAULT_DRAWER_STYLE = "solid"
+
+type SortOption = {
+	id: string,
+	label: string,
+	default_dir: string,
+}
+
+type StyleOption = {
+	id: string,
+	label: string,
+}
+
+local SORT_OPTIONS: { SortOption } = {
+	{ id = "git", label = "Git priority", default_dir = "desc" },
+	{ id = "name", label = "Name", default_dir = "asc" },
+	{ id = "size", label = "Size", default_dir = "desc" },
+	{ id = "modified", label = "Modified", default_dir = "desc" },
+	{ id = "created", label = "Created", default_dir = "desc" },
+	{ id = "manual", label = "Manual (drag)", default_dir = "asc" },
+}
+
+local SORT_OPTION_BY_ID: { [string]: SortOption } = {}
+for _, opt in ipairs(SORT_OPTIONS) do
+	SORT_OPTION_BY_ID[opt.id] = opt
+end
+
+local BG_OPTIONS: { StyleOption } = {
+	{ id = "transparent", label = "Transparent" },
+	{ id = "theme", label = "Theme (Default)" },
+	{ id = "solid", label = "Solid" },
+}
+
+local BG_OPTION_BY_ID: { [string]: StyleOption } = {}
+for _, opt in ipairs(BG_OPTIONS) do
+	BG_OPTION_BY_ID[opt.id] = opt
+end
+
+local DRAWER_OPTIONS: { StyleOption } = {
+	{ id = "solid", label = "Solid (Default)" },
+	{ id = "translucent", label = "Translucent" },
+	{ id = "frosted", label = "Frosted Blur" },
+	{ id = "liquid-glass", label = "Liquid Glass" },
+}
+
+local DRAWER_OPTION_BY_ID: { [string]: StyleOption } = {}
+for _, opt in ipairs(DRAWER_OPTIONS) do
+	DRAWER_OPTION_BY_ID[opt.id] = opt
+end
+
 local MEDIA_EXTS: { [string]: boolean } = {
 	png = true,
 	jpg = true,
@@ -141,6 +196,7 @@ type FileEntry = {
 	kind: string,
 	size: number,
 	mtimeMs: number,
+	birthtimeMs: number?,
 	git: string?,
 }
 
@@ -152,6 +208,9 @@ type DirNode = {
 	files: { FileEntry },
 	directCount: number,
 	totalFiles: number,
+	totalBytes: number?,
+	latestMtimeMs: number?,
+	birthtimeMs: number?,
 	dirtyCount: number,
 	depth: number,
 	composition: { [string]: number },
@@ -226,6 +285,9 @@ type SearchCard = {
 	dir: string,
 	files: { FileEntry },
 	dirty_hits: number,
+	total_bytes: number,
+	latest_mtime: number,
+	latest_birth: number,
 }
 
 type Projection = {
@@ -876,8 +938,211 @@ local function file_preview_summary(files: { FileEntry }): string
 	return summary
 end
 
+local function validate_sort_by(raw: any): string
+	if type(raw) == "string" and SORT_OPTION_BY_ID[raw] ~= nil then
+		return raw
+	end
+	return DEFAULT_SORT_BY
+end
+
+local function validate_sort_dir(raw: any, fallback: string): string
+	if raw == "asc" or raw == "desc" then
+		return raw
+	end
+	return fallback
+end
+
+local function read_appearance_prefs(): (string, string)
+	local bg_style = DEFAULT_BG_STYLE
+	local drawer_style = DEFAULT_DRAWER_STYLE
+	local ok, stored = pcall(tern.kv.get, KV_APPEARANCE_KEY)
+	if ok and type(stored) == "table" then
+		if type(stored.bg_style) == "string" and BG_OPTION_BY_ID[stored.bg_style] ~= nil then
+			bg_style = stored.bg_style
+		end
+		if type(stored.drawer_style) == "string" and DRAWER_OPTION_BY_ID[stored.drawer_style] ~= nil then
+			drawer_style = stored.drawer_style
+		end
+	end
+	return bg_style, drawer_style
+end
+
+local function read_manual_orders(): { [string]: { string } }
+	local out: { [string]: { string } } = {}
+	local ok, stored = pcall(tern.kv.get, KV_MANUAL_ORDER_KEY)
+	if not ok or type(stored) ~= "table" then
+		return out
+	end
+	for k, v in pairs(stored) do
+		if type(k) == "string" and type(v) == "table" then
+			local list: { string } = {}
+			for _, item in ipairs(v) do
+				if type(item) == "string" and item ~= "" then
+					list[#list + 1] = item
+				end
+			end
+			if #list > 0 then
+				out[k] = list
+			end
+		end
+	end
+	return out
+end
+
+local function manual_order_key(root: string, drill_path: string): string
+	local norm = normalize_root(root)
+	if tern.runtime.os == "windows" then
+		norm = norm:lower()
+	end
+	return norm .. "::" .. (drill_path or "")
+end
+
+local function compare_numbers(a: number, b: number, dir: string): number
+	if a == b then return 0 end
+	if dir == "asc" then
+		return a < b and -1 or 1
+	end
+	return a > b and -1 or 1
+end
+
+local function compare_names(a: string, b: string, dir: string): number
+	local la = a:lower()
+	local lb = b:lower()
+	if la == lb then
+		if a == b then return 0 end
+		if dir == "asc" then
+			return a < b and -1 or 1
+		end
+		return a > b and -1 or 1
+	end
+	if dir == "asc" then
+		return la < lb and -1 or 1
+	end
+	return la > lb and -1 or 1
+end
+
+local function sort_files(files: { FileEntry }, sort_by: string, sort_dir: string): { FileEntry }
+	local out = table.create(#files) :: { FileEntry }
+	for i = 1, #files do
+		out[i] = files[i]
+	end
+	if #out <= 1 then
+		return out
+	end
+
+	table.sort(out, function(a: FileEntry, b: FileEntry): boolean
+		if sort_by == "name" then
+			local c = compare_names(a.name, b.name, sort_dir)
+			if c ~= 0 then return c < 0 end
+			return a.path < b.path
+		elseif sort_by == "size" then
+			local c = compare_numbers(a.size or 0, b.size or 0, sort_dir)
+			if c ~= 0 then return c < 0 end
+			return compare_names(a.name, b.name, "asc") < 0
+		elseif sort_by == "modified" then
+			local c = compare_numbers(a.mtimeMs or 0, b.mtimeMs or 0, sort_dir)
+			if c ~= 0 then return c < 0 end
+			return compare_names(a.name, b.name, "asc") < 0
+		elseif sort_by == "created" then
+			local c = compare_numbers(a.birthtimeMs or 0, b.birthtimeMs or 0, sort_dir)
+			if c ~= 0 then return c < 0 end
+			return compare_names(a.name, b.name, "asc") < 0
+		end
+
+		local ad = a.git ~= nil
+		local bd = b.git ~= nil
+		if ad ~= bd then return ad end
+		local mtime_dir = sort_by == "git" and sort_dir or "desc"
+		local c = compare_numbers(a.mtimeMs or 0, b.mtimeMs or 0, mtime_dir)
+		if c ~= 0 then return c < 0 end
+		return compare_names(a.name, b.name, "asc") < 0
+	end)
+
+	return out
+end
+
+local function sort_collapsed_dirs(
+	cols: { CollapsedDir },
+	sort_by: string,
+	sort_dir: string,
+	manual_list: { string }?
+): { CollapsedDir }
+	local out = table.create(#cols) :: { CollapsedDir }
+	for i = 1, #cols do
+		out[i] = cols[i]
+	end
+	if #out <= 1 then
+		return out
+	end
+
+	local rank: { [string]: number }? = nil
+	if sort_by == "manual" and manual_list ~= nil then
+		local map: { [string]: number } = {}
+		for i, path in ipairs(manual_list) do
+			if map[path] == nil then
+				map[path] = i
+			end
+		end
+		rank = map
+	end
+
+	local function display_name(col: CollapsedDir): string
+		return table.concat(col.segs, "/")
+	end
+
+	table.sort(out, function(a: CollapsedDir, b: CollapsedDir): boolean
+		if rank ~= nil then
+			local ra = rank[a.node.path]
+			local rb = rank[b.node.path]
+			if ra ~= nil and rb ~= nil then
+				return ra < rb
+			elseif ra ~= nil then
+				return true
+			elseif rb ~= nil then
+				return false
+			end
+			local ad = a.node.dirtyCount > 0
+			local bd = b.node.dirtyCount > 0
+			if ad ~= bd then return ad end
+			local c = compare_numbers(a.node.totalFiles, b.node.totalFiles, "desc")
+			if c ~= 0 then return c < 0 end
+			return compare_names(display_name(a), display_name(b), "asc") < 0
+		end
+
+		if sort_by == "name" then
+			local c = compare_names(display_name(a), display_name(b), sort_dir)
+			if c ~= 0 then return c < 0 end
+			return a.node.path < b.node.path
+		elseif sort_by == "size" then
+			local c = compare_numbers(a.node.totalBytes or 0, b.node.totalBytes or 0, sort_dir)
+			if c ~= 0 then return c < 0 end
+			return compare_names(display_name(a), display_name(b), "asc") < 0
+		elseif sort_by == "modified" then
+			local c = compare_numbers(a.node.latestMtimeMs or 0, b.node.latestMtimeMs or 0, sort_dir)
+			if c ~= 0 then return c < 0 end
+			return compare_names(display_name(a), display_name(b), "asc") < 0
+		elseif sort_by == "created" then
+			local c = compare_numbers(a.node.birthtimeMs or 0, b.node.birthtimeMs or 0, sort_dir)
+			if c ~= 0 then return c < 0 end
+			return compare_names(display_name(a), display_name(b), "asc") < 0
+		end
+
+		local ad = a.node.dirtyCount > 0
+		local bd = b.node.dirtyCount > 0
+		if ad ~= bd then return ad end
+		local count_dir = sort_by == "git" and sort_dir or "desc"
+		local c = compare_numbers(a.node.totalFiles, b.node.totalFiles, count_dir)
+		if c ~= 0 then return c < 0 end
+		return compare_names(display_name(a), display_name(b), "asc") < 0
+	end)
+
+	return out
+end
+
 local function browse_projection(state: any, snapshot: Snapshot, drill_path: string, expanded_cards: { [string]: boolean }): Projection
 	local curr, resolved_path = resolve_drill_node(snapshot, drill_path)
+	local sort_by = state.sort_by or DEFAULT_SORT_BY
+	local sort_dir = state.sort_dir or DEFAULT_SORT_DIR
 	local cards: { BrowseCard } = {}
 	local visible_files: { FileEntry } = {}
 	local row_count = 0
@@ -885,58 +1150,71 @@ local function browse_projection(state: any, snapshot: Snapshot, drill_path: str
 	if #curr.files > 0 then
 		local is_leaf_focus = (#curr.childPaths == 0)
 		local ckey = "__current__:" .. resolved_path
+		local sorted_curr_files = sort_files(curr.files, sort_by, sort_dir)
 		cards[#cards + 1] = {
 			card_kind = "current",
 			key = ckey,
 			col = nil,
 			node = curr,
-			files = curr.files,
+			files = sorted_curr_files,
 			unclamped = is_leaf_focus,
 		}
 		if not is_card_collapsed(state, ckey, "current") then
-			local limit = (is_leaf_focus or expanded_cards[ckey]) and #curr.files or math.min(#curr.files, LEAF_CLAMP)
+			local limit = (is_leaf_focus or expanded_cards[ckey]) and #sorted_curr_files or math.min(#sorted_curr_files, LEAF_CLAMP)
 			for i = 1, limit do
-				visible_files[#visible_files + 1] = curr.files[i]
+				visible_files[#visible_files + 1] = sorted_curr_files[i]
 				row_count += 1
 			end
 		end
 	end
 
+	local child_cols: { CollapsedDir } = {}
 	for _, child_path in ipairs(curr.childPaths) do
 		local col = collapse_chain(snapshot.nodes, child_path)
 		if col then
-			local cnode = col.node
-			if #cnode.childPaths > 0 then
-				cards[#cards + 1] = {
-					card_kind = "nonleaf",
-					key = cnode.path,
-					col = col,
-					node = cnode,
-					files = cnode.files,
-					unclamped = false,
-				}
-				if not is_card_collapsed(state, cnode.path, "nonleaf") then
-					local direct_limit = math.min(#cnode.files, DIRECT_STRIP_CLAMP)
-					for i = 1, direct_limit do
-						visible_files[#visible_files + 1] = cnode.files[i]
-						row_count += 1
-					end
+			child_cols[#child_cols + 1] = col
+		end
+	end
+
+	local manual_list: { string }? = nil
+	if sort_by == "manual" and state.manual_orders then
+		manual_list = state.manual_orders[manual_order_key(state.root, resolved_path)]
+	end
+	local sorted_cols = sort_collapsed_dirs(child_cols, sort_by, sort_dir, manual_list)
+
+	for _, col in ipairs(sorted_cols) do
+		local cnode = col.node
+		local sorted_files = sort_files(cnode.files, sort_by, sort_dir)
+		if #cnode.childPaths > 0 then
+			cards[#cards + 1] = {
+				card_kind = "nonleaf",
+				key = cnode.path,
+				col = col,
+				node = cnode,
+				files = sorted_files,
+				unclamped = false,
+			}
+			if not is_card_collapsed(state, cnode.path, "nonleaf") then
+				local direct_limit = math.min(#sorted_files, DIRECT_STRIP_CLAMP)
+				for i = 1, direct_limit do
+					visible_files[#visible_files + 1] = sorted_files[i]
+					row_count += 1
 				end
-			else
-				cards[#cards + 1] = {
-					card_kind = "leaf",
-					key = cnode.path,
-					col = col,
-					node = cnode,
-					files = cnode.files,
-					unclamped = false,
-				}
-				if not is_card_collapsed(state, cnode.path, "leaf") then
-					local limit = expanded_cards[cnode.path] and #cnode.files or math.min(#cnode.files, LEAF_CLAMP)
-					for i = 1, limit do
-						visible_files[#visible_files + 1] = cnode.files[i]
-						row_count += 1
-					end
+			end
+		else
+			cards[#cards + 1] = {
+				card_kind = "leaf",
+				key = cnode.path,
+				col = col,
+				node = cnode,
+				files = sorted_files,
+				unclamped = false,
+			}
+			if not is_card_collapsed(state, cnode.path, "leaf") then
+				local limit = expanded_cards[cnode.path] and #sorted_files or math.min(#sorted_files, LEAF_CLAMP)
+				for i = 1, limit do
+					visible_files[#visible_files + 1] = sorted_files[i]
+					row_count += 1
 				end
 			end
 		end
@@ -959,6 +1237,8 @@ local function search_projection(
 	resolved_drill_path: string,
 	query: string,
 	git_only: boolean,
+	sort_by: string,
+	sort_dir: string,
 	expanded_cards: { [string]: boolean }
 ): Projection
 	local tokens: { string } = {}
@@ -988,7 +1268,14 @@ local function search_projection(
 				local dir = f.dir
 				local grp = grouped[dir]
 				if not grp then
-					grp = { dir = dir, files = {}, dirty_hits = 0 }
+					grp = {
+						dir = dir,
+						files = {},
+						dirty_hits = 0,
+						total_bytes = 0,
+						latest_mtime = 0,
+						latest_birth = 0,
+					}
 					grouped[dir] = grp
 					order[#order + 1] = grp
 				end
@@ -996,26 +1283,49 @@ local function search_projection(
 				if f.git then
 					grp.dirty_hits += 1
 				end
+				grp.total_bytes += (f.size or 0)
+				local fmtime = f.mtimeMs or 0
+				if fmtime > grp.latest_mtime then
+					grp.latest_mtime = fmtime
+				end
+				local fbirth = f.birthtimeMs or 0
+				if fbirth > grp.latest_birth then
+					grp.latest_birth = fbirth
+				end
 			end
 		end
 	end
 
 	for _, grp in ipairs(order) do
-		table.sort(grp.files, function(a, b)
-			local ad = a.git ~= nil
-			local bd = b.git ~= nil
-			if ad ~= bd then return ad end
-			if a.mtimeMs ~= b.mtimeMs then return a.mtimeMs > b.mtimeMs end
-			return a.name:lower() < b.name:lower()
-		end)
+		grp.files = sort_files(grp.files, sort_by, sort_dir)
 	end
 
-	table.sort(order, function(a, b)
+	table.sort(order, function(a: SearchCard, b: SearchCard): boolean
+		if sort_by == "name" then
+			local c = compare_names(a.dir, b.dir, sort_dir)
+			if c ~= 0 then return c < 0 end
+			return a.dir < b.dir
+		elseif sort_by == "size" then
+			local c = compare_numbers(a.total_bytes, b.total_bytes, sort_dir)
+			if c ~= 0 then return c < 0 end
+			return compare_names(a.dir, b.dir, "asc") < 0
+		elseif sort_by == "modified" then
+			local c = compare_numbers(a.latest_mtime, b.latest_mtime, sort_dir)
+			if c ~= 0 then return c < 0 end
+			return compare_names(a.dir, b.dir, "asc") < 0
+		elseif sort_by == "created" then
+			local c = compare_numbers(a.latest_birth, b.latest_birth, sort_dir)
+			if c ~= 0 then return c < 0 end
+			return compare_names(a.dir, b.dir, "asc") < 0
+		end
+
 		local ad = a.dirty_hits > 0
 		local bd = b.dirty_hits > 0
 		if ad ~= bd then return ad end
-		if #a.files ~= #b.files then return #a.files > #b.files end
-		return a.dir:lower() < b.dir:lower()
+		local count_dir = sort_by == "git" and sort_dir or "desc"
+		local c = compare_numbers(#a.files, #b.files, count_dir)
+		if c ~= 0 then return c < 0 end
+		return compare_names(a.dir, b.dir, "asc") < 0
 	end)
 
 	local shown_cards: { SearchCard } = {}
@@ -1051,6 +1361,9 @@ local function compute_projection(state: any): Projection
 	local drill_path = state.drill_path or ""
 	local query = state.query or ""
 	local git_only = state.git_only == true
+	local sort_by = state.sort_by or DEFAULT_SORT_BY
+	local sort_dir = state.sort_dir or DEFAULT_SORT_DIR
+	local sort_ver = state.sort_ver or 0
 	local expanded_ver = state.expanded_ver or 0
 	local collapse_ver = state.collapse_ver or 0
 
@@ -1060,6 +1373,9 @@ local function compute_projection(state: any): Projection
 		and cached.drill_path == drill_path
 		and cached.query == query
 		and cached.git_only == git_only
+		and cached.sort_by == sort_by
+		and cached.sort_dir == sort_dir
+		and cached.sort_ver == sort_ver
 		and cached.expanded_ver == expanded_ver
 		and cached.collapse_ver == collapse_ver
 	then
@@ -1081,7 +1397,7 @@ local function compute_projection(state: any): Projection
 	else
 		local _, resolved = resolve_drill_node(snap, drill_path)
 		if is_filtered_mode(state) then
-			proj = search_projection(snap, resolved, query, git_only, state.expanded_cards)
+			proj = search_projection(snap, resolved, query, git_only, sort_by, sort_dir, state.expanded_cards)
 		else
 			proj = browse_projection(state, snap, resolved, state.expanded_cards)
 		end
@@ -1092,6 +1408,9 @@ local function compute_projection(state: any): Projection
 		drill_path = drill_path,
 		query = query,
 		git_only = git_only,
+		sort_by = sort_by,
+		sort_dir = sort_dir,
+		sort_ver = sort_ver,
 		expanded_ver = expanded_ver,
 		collapse_ver = collapse_ver,
 		proj = proj,
@@ -1912,7 +2231,12 @@ local function execute_delete(state: any, cx: BlockCx)
 	)
 end
 
-local function folder_context_menu(node: DirNode, collapse_key: string?, collapsed: boolean?): { any }
+local function folder_context_menu(
+	node: DirNode,
+	collapse_key: string?,
+	collapsed: boolean?,
+	allow_manual_move: boolean?
+): { any }
 	local items: { any } = {}
 	if collapse_key ~= nil then
 		items[#items + 1] = {
@@ -1920,6 +2244,18 @@ local function folder_context_menu(node: DirNode, collapse_key: string?, collaps
 			label = collapsed and "Expand card" or "Collapse card",
 			icon = "layers",
 		}
+		if allow_manual_move then
+			items[#items + 1] = {
+				id = "move-card-up=" .. collapse_key,
+				label = "Move earlier",
+				icon = "arrow-left",
+			}
+			items[#items + 1] = {
+				id = "move-card-down=" .. collapse_key,
+				label = "Move later",
+				icon = "arrow-right",
+			}
+		end
 		items[#items + 1] = "-"
 	end
 	items[#items + 1] = { id = "drill=" .. node.path, label = "Open folder", icon = "folder" }
@@ -2081,7 +2417,18 @@ local function chain_title_nodes(segs: { string }): { Node }
 	return out
 end
 
-local function build_sub_block(snapshot: Snapshot, parent_node: DirNode, sub_col: CollapsedDir): Node
+local function collect_sorted_sub_cols(state: any, snapshot: Snapshot, child_paths: { string }): { CollapsedDir }
+	local sub_cols: { CollapsedDir } = {}
+	for _, child_path in ipairs(child_paths) do
+		local sub_col = collapse_chain(snapshot.nodes, child_path)
+		if sub_col then
+			sub_cols[#sub_cols + 1] = sub_col
+		end
+	end
+	return sort_collapsed_dirs(sub_cols, state.sort_by or DEFAULT_SORT_BY, state.sort_dir or DEFAULT_SORT_DIR, nil)
+end
+
+local function build_sub_block(state: any, snapshot: Snapshot, parent_node: DirNode, sub_col: CollapsedDir): Node
 	local snode = sub_col.node
 	local sub_title = table.concat(sub_col.segs, " / ")
 	local pct = parent_node.totalFiles > 0 and math.floor((snode.totalFiles * 100 / parent_node.totalFiles) + 0.5) or 0
@@ -2092,8 +2439,11 @@ local function build_sub_block(snapshot: Snapshot, parent_node: DirNode, sub_col
 	if snode.dirtyCount > 0 then
 		head_right[#head_right + 1] = ui.badge(tostring(snode.dirtyCount) .. " dirty", "warning")
 	end
+	local meta_text = if state.sort_by == "size"
+		then tostring(snode.totalFiles) .. " · " .. format_bytes(snode.totalBytes or 0)
+		else tostring(snode.totalFiles) .. " · " .. tostring(pct) .. "%"
 	head_right[#head_right + 1] = ui.text({
-		ui.span(tostring(snode.totalFiles) .. " · " .. tostring(pct) .. "%", "muted mono"),
+		ui.span(meta_text, "muted mono"),
 	})
 
 	local sub_head = ui.el("div", {
@@ -2122,34 +2472,33 @@ local function build_sub_block(snapshot: Snapshot, parent_node: DirNode, sub_col
 	local chips_node: Node? = nil
 
 	if #snode.childPaths > 0 then
+		local gc_cols = collect_sorted_sub_cols(state, snapshot, snode.childPaths)
 		local chips: { Node } = {}
-		local chip_limit = math.min(#snode.childPaths, CHIP_CLAMP)
+		local chip_limit = math.min(#gc_cols, CHIP_CLAMP)
 		for i = 1, chip_limit do
-			local gc_col = collapse_chain(snapshot.nodes, snode.childPaths[i])
-			if gc_col then
-				local gc_node = gc_col.node
-				local gc_title = table.concat(gc_col.segs, "/")
-				local chip_kids: { Node } = {}
-				if gc_node.dirtyCount > 0 then
-					chip_kids[#chip_kids + 1] = ui.el("span", { key = "d", class = "bq-git-dot", role = "bq.dirty-dot" })
-				end
-				chip_kids[#chip_kids + 1] = ui.text({
-					ui.span(gc_title),
-					ui.span(" " .. tostring(gc_node.totalFiles), "muted mono"),
-				})
-				chips[#chips + 1] = ui.el("div", {
-					key = "gc:" .. gc_node.path,
-					class = gc_node.dirtyCount > 0 and "bq-chip bq-chip-dirty" or "bq-chip",
-					role = "bq.chip",
-					title = gc_node.path .. " (" .. pluralize(gc_node.totalFiles, "file") .. ")",
-					actions = {
-						click = "drill=" .. gc_node.path,
-					},
-				}, chip_kids)
+			local gc_col = gc_cols[i]
+			local gc_node = gc_col.node
+			local gc_title = table.concat(gc_col.segs, "/")
+			local chip_kids: { Node } = {}
+			if gc_node.dirtyCount > 0 then
+				chip_kids[#chip_kids + 1] = ui.el("span", { key = "d", class = "bq-git-dot", role = "bq.dirty-dot" })
 			end
+			chip_kids[#chip_kids + 1] = ui.text({
+				ui.span(gc_title),
+				ui.span(" " .. tostring(gc_node.totalFiles), "muted mono"),
+			})
+			chips[#chips + 1] = ui.el("div", {
+				key = "gc:" .. gc_node.path,
+				class = gc_node.dirtyCount > 0 and "bq-chip bq-chip-dirty" or "bq-chip",
+				role = "bq.chip",
+				title = gc_node.path .. " (" .. pluralize(gc_node.totalFiles, "file") .. ")",
+				actions = {
+					click = "drill=" .. gc_node.path,
+				},
+			}, chip_kids)
 		end
-		if #snode.childPaths > CHIP_CLAMP then
-			local rem = #snode.childPaths - CHIP_CLAMP
+		if #gc_cols > CHIP_CLAMP then
+			local rem = #gc_cols - CHIP_CLAMP
 			chips[#chips + 1] = ui.el("div", {
 				key = "gc-more",
 				class = "bq-chip bq-chip-more",
@@ -2162,8 +2511,9 @@ local function build_sub_block(snapshot: Snapshot, parent_node: DirNode, sub_col
 		end
 		chips_node = ui.el("div", { key = "chips", class = "bq-chips", role = "bq.chips" }, chips)
 	else
+		local preview_files = sort_files(snode.files, state.sort_by or DEFAULT_SORT_BY, state.sort_dir or DEFAULT_SORT_DIR)
 		main_kids[#main_kids + 1] = ui.el("div", { key = "prev", class = "bq-sub-preview", role = "bq.sub-preview" }, {
-			ui.text({ ui.span(file_preview_summary(snode.files), "muted") }),
+			ui.text({ ui.span(file_preview_summary(preview_files), "muted") }),
 		})
 	end
 
@@ -2296,9 +2646,13 @@ local function build_browse_card(state: any, snapshot: Snapshot, card: BrowseCar
 
 	local col = card.col :: CollapsedDir
 	local cnode = col.node
+	local allow_manual_move = state.sort_by == "manual"
 
 	if card.card_kind == "nonleaf" then
 		local subtitle = pluralize(#cnode.childPaths, "module") .. " · " .. pluralize(math.max(1, cnode.depth), "level")
+		if state.sort_by == "size" then
+			subtitle = subtitle .. " · " .. format_bytes(cnode.totalBytes or 0)
+		end
 		local header = build_card_header(
 			chain_title_nodes(col.segs),
 			subtitle,
@@ -2306,37 +2660,36 @@ local function build_browse_card(state: any, snapshot: Snapshot, card: BrowseCar
 			cnode.dirtyCount,
 			#col.segs,
 			"drill=" .. cnode.path,
-			folder_context_menu(cnode, card.key, collapsed),
+			folder_context_menu(cnode, card.key, collapsed, allow_manual_move),
 			cnode.path
 		)
+		local sub_cols = collect_sorted_sub_cols(state, snapshot, cnode.childPaths)
 		if collapsed then
 			local body_kids: { Node } = {}
 			local chips: { Node } = {}
-			local chip_limit = math.min(#cnode.childPaths, COMPACT_CHIP_CLAMP)
+			local chip_limit = math.min(#sub_cols, COMPACT_CHIP_CLAMP)
 			for i = 1, chip_limit do
-				local sub_col = collapse_chain(snapshot.nodes, cnode.childPaths[i])
-				if sub_col then
-					local sub_node = sub_col.node
-					local sub_title = table.concat(sub_col.segs, "/")
-					local chip_kids: { Node } = {}
-					if sub_node.dirtyCount > 0 then
-						chip_kids[#chip_kids + 1] = ui.el("span", { key = "d", class = "bq-git-dot", role = "bq.dirty-dot" })
-					end
-					chip_kids[#chip_kids + 1] = ui.text({
-						ui.span(sub_title),
-						ui.span(" " .. tostring(sub_node.totalFiles), "muted mono"),
-					})
-					chips[#chips + 1] = ui.el("div", {
-						key = "cc:" .. sub_node.path,
-						class = sub_node.dirtyCount > 0 and "bq-chip bq-chip-dirty" or "bq-chip",
-						role = "bq.chip",
-						title = sub_node.path .. " (" .. pluralize(sub_node.totalFiles, "file") .. ")",
-						actions = { click = "drill=" .. sub_node.path },
-					}, chip_kids)
+				local sub_col = sub_cols[i]
+				local sub_node = sub_col.node
+				local sub_title = table.concat(sub_col.segs, "/")
+				local chip_kids: { Node } = {}
+				if sub_node.dirtyCount > 0 then
+					chip_kids[#chip_kids + 1] = ui.el("span", { key = "d", class = "bq-git-dot", role = "bq.dirty-dot" })
 				end
+				chip_kids[#chip_kids + 1] = ui.text({
+					ui.span(sub_title),
+					ui.span(" " .. tostring(sub_node.totalFiles), "muted mono"),
+				})
+				chips[#chips + 1] = ui.el("div", {
+					key = "cc:" .. sub_node.path,
+					class = sub_node.dirtyCount > 0 and "bq-chip bq-chip-dirty" or "bq-chip",
+					role = "bq.chip",
+					title = sub_node.path .. " (" .. pluralize(sub_node.totalFiles, "file") .. ")",
+					actions = { click = "drill=" .. sub_node.path },
+				}, chip_kids)
 			end
-			if #cnode.childPaths > COMPACT_CHIP_CLAMP then
-				local rem = #cnode.childPaths - COMPACT_CHIP_CLAMP
+			if #sub_cols > COMPACT_CHIP_CLAMP then
+				local rem = #sub_cols - COMPACT_CHIP_CLAMP
 				chips[#chips + 1] = ui.el("div", {
 					key = "cc-more",
 					class = "bq-chip bq-chip-more",
@@ -2350,14 +2703,14 @@ local function build_browse_card(state: any, snapshot: Snapshot, card: BrowseCar
 			if #chips > 0 then
 				body_kids[#body_kids + 1] = ui.el("div", { key = "cchips", class = "bq-chips bq-chips-compact", role = "bq.chips" }, chips)
 			end
-			if #cnode.files > 0 then
+			if #card.files > 0 then
 				body_kids[#body_kids + 1] = ui.el("div", { key = "cfiles", class = "bq-sub-preview", role = "bq.compact-files" }, {
-					ui.text({ ui.span(file_preview_summary(cnode.files), "muted") }),
+					ui.text({ ui.span(file_preview_summary(card.files), "muted") }),
 				})
 			end
 			local label = "Expand · " .. pluralize(#cnode.childPaths, "module")
-			if #cnode.files > 0 then
-				label = label .. ", " .. pluralize(#cnode.files, "file")
+			if #card.files > 0 then
+				label = label .. ", " .. pluralize(#card.files, "file")
 			end
 			label = label .. " ▾"
 			body_kids[#body_kids + 1] = build_expand_button("cexp", "toggle-card-collapse=" .. card.key, label, "accent")
@@ -2366,10 +2719,10 @@ local function build_browse_card(state: any, snapshot: Snapshot, card: BrowseCar
 
 		local body_kids: { Node } = {}
 
-		if #cnode.files > 0 then
-			local strip_kids = build_file_rows_body(state, cnode.files, "df", DIRECT_STRIP_CLAMP, nil, false, "more file")
-			if #cnode.files > DIRECT_STRIP_CLAMP then
-				local rem = #cnode.files - DIRECT_STRIP_CLAMP
+		if #card.files > 0 then
+			local strip_kids = build_file_rows_body(state, card.files, "df", DIRECT_STRIP_CLAMP, nil, false, "more file")
+			if #card.files > DIRECT_STRIP_CLAMP then
+				local rem = #card.files - DIRECT_STRIP_CLAMP
 				strip_kids[#strip_kids + 1] = build_expand_button("dmore", "drill=" .. cnode.path, "+" .. tostring(rem) .. " more direct files →", "muted")
 			end
 			body_kids[#body_kids + 1] = ui.el("div", {
@@ -2380,16 +2733,13 @@ local function build_browse_card(state: any, snapshot: Snapshot, card: BrowseCar
 		end
 
 		local expanded = state.expanded_cards[cnode.path] == true
-		local sub_limit = expanded and #cnode.childPaths or math.min(#cnode.childPaths, SUB_CLAMP)
+		local sub_limit = expanded and #sub_cols or math.min(#sub_cols, SUB_CLAMP)
 		for i = 1, sub_limit do
-			local sub_col = collapse_chain(snapshot.nodes, cnode.childPaths[i])
-			if sub_col then
-				body_kids[#body_kids + 1] = build_sub_block(snapshot, cnode, sub_col)
-			end
+			body_kids[#body_kids + 1] = build_sub_block(state, snapshot, cnode, sub_cols[i])
 		end
 
-		if #cnode.childPaths > SUB_CLAMP then
-			local rem = #cnode.childPaths - SUB_CLAMP
+		if #sub_cols > SUB_CLAMP then
+			local rem = #sub_cols - SUB_CLAMP
 			local label = expanded and "Collapse modules" or ("Show " .. pluralize(rem, "more module"))
 			body_kids[#body_kids + 1] = build_expand_button("exp", "expand-card=" .. cnode.path, label, "accent")
 		end
@@ -2397,14 +2747,18 @@ local function build_browse_card(state: any, snapshot: Snapshot, card: BrowseCar
 		return build_card_shell("card:" .. cnode.path, cnode.dirtyCount > 0, header, cnode.composition, body_kids)
 	end
 
+	local leaf_sub = #card.files == 0 and "Empty folder" or pluralize(#card.files, "file")
+	if state.sort_by == "size" then
+		leaf_sub = leaf_sub .. " · " .. format_bytes(cnode.totalBytes or 0)
+	end
 	local header = build_card_header(
 		chain_title_nodes(col.segs),
-		#cnode.files == 0 and "Empty folder" or pluralize(#cnode.files, "file"),
+		leaf_sub,
 		cnode.totalFiles,
 		cnode.dirtyCount,
 		#col.segs,
 		"drill=" .. cnode.path,
-		folder_context_menu(cnode, card.key, collapsed),
+		folder_context_menu(cnode, card.key, collapsed, allow_manual_move),
 		cnode.path
 	)
 	if collapsed then
@@ -2424,14 +2778,14 @@ local function build_browse_card(state: any, snapshot: Snapshot, card: BrowseCar
 		return build_card_shell("card:" .. cnode.path, cnode.dirtyCount > 0, header, cnode.composition, body_kids, true)
 	end
 	local body_kids: { Node }
-	if #cnode.files == 0 then
+	if #card.files == 0 then
 		body_kids = {
 			ui.el("div", { key = "empty", class = "bq-sub-preview", role = "bq.empty-row" }, {
 				ui.text({ ui.span("Empty folder", "muted") }),
 			}),
 		}
 	else
-		body_kids = build_file_rows_body(state, cnode.files, "lf", LEAF_CLAMP, cnode.path, false, "more file")
+		body_kids = build_file_rows_body(state, card.files, "lf", LEAF_CLAMP, cnode.path, false, "more file")
 	end
 
 	return build_card_shell("card:" .. cnode.path, cnode.dirtyCount > 0, header, cnode.composition, body_kids)
@@ -2453,6 +2807,87 @@ local function build_search_card(state: any, snapshot: Snapshot, grp: SearchCard
 	)
 	local body_kids = build_file_rows_body(state, grp.files, "sf", SEARCH_ROW_CLAMP, ekey, false, "more match", "more matches")
 	return build_card_shell("scard:" .. (grp.dir == "" and "__root__" or grp.dir), grp.dirty_hits > 0, header, files_composition(grp.files), body_kids)
+end
+
+local function build_settings_menu_items(state: any): { any }
+	local items: { any } = {
+		{ header = "Sort by" },
+	}
+	for _, opt in ipairs(SORT_OPTIONS) do
+		items[#items + 1] = {
+			id = "set-sort=" .. opt.id,
+			label = opt.label,
+			radio = "sort",
+			checked = state.sort_by == opt.id,
+		}
+	end
+
+	local manual_disabled: string? = state.sort_by == "manual" and "Manual order does not use direction" or nil
+	items[#items + 1] = "-"
+	items[#items + 1] = { header = "Order" }
+	items[#items + 1] = {
+		id = "set-sort-dir=asc",
+		label = "Ascending (↑)",
+		radio = "order",
+		checked = state.sort_dir == "asc",
+		disabled = manual_disabled,
+	}
+	items[#items + 1] = {
+		id = "set-sort-dir=desc",
+		label = "Descending (↓)",
+		radio = "order",
+		checked = state.sort_dir == "desc",
+		disabled = manual_disabled,
+	}
+
+	items[#items + 1] = "-"
+	items[#items + 1] = { header = "View" }
+	items[#items + 1] = {
+		id = "toggle-compact",
+		label = "Compact overview",
+		checked = state.compact_cards,
+		keys = { "c" },
+	}
+	items[#items + 1] = {
+		id = "toggle-hidden",
+		label = "Show hidden files",
+		checked = state.show_hidden,
+	}
+
+	local bg_opt = BG_OPTION_BY_ID[state.bg_style] or BG_OPTION_BY_ID[DEFAULT_BG_STYLE]
+	local bg_label = (bg_opt.label:gsub(" %(Default%)$", ""))
+	local drawer_opt = DRAWER_OPTION_BY_ID[state.drawer_style] or DRAWER_OPTION_BY_ID[DEFAULT_DRAWER_STYLE]
+	local drawer_label = (drawer_opt.label:gsub(" %(Default%)$", ""))
+
+	items[#items + 1] = "-"
+	items[#items + 1] = { header = "Appearance" }
+	items[#items + 1] = {
+		id = "pick-bg",
+		label = "Background: " .. bg_label .. "…",
+		icon = "layers",
+	}
+	items[#items + 1] = {
+		id = "pick-drawer",
+		label = "Preview drawer: " .. drawer_label .. "…",
+		icon = "layers",
+	}
+
+	return items
+end
+
+local function sort_indicator_label(sort_by: string, sort_dir: string): string?
+	if sort_by == "git" then
+		if sort_dir == "asc" then
+			return "Git ↑"
+		end
+		return nil
+	end
+	if sort_by == "manual" then
+		return "Manual"
+	end
+	local opt = SORT_OPTION_BY_ID[sort_by]
+	if not opt then return nil end
+	return opt.label .. (sort_dir == "asc" and " ↑" or " ↓")
 end
 
 local function build_topbar(state: any): Node
@@ -2498,15 +2933,6 @@ local function build_topbar(state: any): Node
 			title = "Show only Git-modified files",
 			actions = { click = "toggle-git" },
 		}),
-		ui.button(state.show_hidden and "Hidden: on" or "Hidden", {
-			key = "hidden-btn",
-			icon = "sliders",
-			size = "sm",
-			variant = state.show_hidden and "default" or "quiet",
-			on = state.show_hidden,
-			title = state.show_hidden and "Showing dotfiles (click to hide)" or "Show hidden dotfiles",
-			actions = { click = "toggle-hidden" },
-		}),
 		ui.button(state.compact_cards and "Compact: on" or "Compact", {
 			key = "compact-btn",
 			icon = "layers",
@@ -2526,6 +2952,16 @@ local function build_topbar(state: any): Node
 			busy = (state.scan_mode == "active"),
 			title = "Rescan directory (r)",
 			actions = { click = "refresh" },
+		}),
+		ui.node("menu", {
+			key = "settings-menu",
+			icon = "sliders",
+			title = "Sort, View & Appearance settings",
+			trigger = "quiet",
+			size = "sm",
+			variant = "dense",
+			align = "end",
+			items = build_settings_menu_items(state),
 		}),
 	}
 
@@ -2656,6 +3092,10 @@ local function build_breadcrumb_bar(state: any, proj: Projection, wide: boolean)
 			actions = { click = "drill-up" },
 		})
 	end
+	local sort_badge = sort_indicator_label(state.sort_by or DEFAULT_SORT_BY, state.sort_dir or DEFAULT_SORT_DIR)
+	if sort_badge then
+		right_kids[#right_kids + 1] = ui.badge(sort_badge, "neutral")
+	end
 	right_kids[#right_kids + 1] = ui.text({
 		ui.span(pluralize(proj.card_count, "card") .. " · " .. pluralize(proj.row_count, "file"), "muted mono"),
 	})
@@ -2732,7 +3172,11 @@ local function build_cards_pane(state: any, proj: Projection, in_split: boolean)
 			for i, card in ipairs(proj.browse_cards) do
 				grid_cards[i] = build_browse_card(state, state.snapshot, card)
 			end
-			kids[#kids + 1] = ui.el("div", { key = "grid", class = "bq-grid", role = "bq.grid" }, grid_cards)
+			local grid_props: { [string]: any } = { key = "grid", class = "bq-grid", role = "bq.grid" }
+			if state.sort_by == "manual" and #grid_cards > 1 then
+				grid_props.drag = "reorder-cards"
+			end
+			kids[#kids + 1] = ui.el("div", grid_props, grid_cards)
 		end
 	end
 
@@ -3210,6 +3654,103 @@ local function toggle_compact_mode(state: any, cx: BlockCx)
 	ensure_selection_for_view(state, cx, nil, true)
 end
 
+local function extract_dragged_card_key(ev: UiEvent): string?
+	local item_id = type(ev.item) == "string" and ev.item or ""
+	if item_id == "" then
+		return nil
+	end
+	local container_id = type(ev.id) == "string" and ev.id or ""
+	if container_id ~= "" then
+		local prefix = container_id .. ".card:"
+		if item_id:sub(1, #prefix) == prefix then
+			return item_id:sub(#prefix + 1)
+		end
+	end
+	return item_id:match("%.card:(.+)$") or item_id:match("^card:(.+)$")
+end
+
+local function current_folder_card_paths(proj: Projection): ({ string }, boolean)
+	local paths: { string } = {}
+	local has_current = false
+	for i, card in ipairs(proj.browse_cards) do
+		if card.card_kind == "current" then
+			if i == 1 then
+				has_current = true
+			end
+		else
+			paths[#paths + 1] = card.key
+		end
+	end
+	return paths, has_current
+end
+
+local function save_manual_order(state: any, drill_path: string, paths: { string })
+	if not state.manual_orders then
+		state.manual_orders = {}
+	end
+	state.manual_orders[manual_order_key(state.root, drill_path)] = paths
+	pcall(tern.kv.set, KV_MANUAL_ORDER_KEY, state.manual_orders)
+	state.sort_ver = (state.sort_ver or 0) + 1
+end
+
+local function handle_reorder_cards(state: any, ev: UiEvent, cx: BlockCx)
+	if state.sort_by ~= "manual" then return end
+	local dragged_key = extract_dragged_card_key(ev)
+	local raw_target = tonumber(ev.value)
+	if not dragged_key or dragged_key == "" or dragged_key:sub(1, 12) == "__current__:" or raw_target == nil then
+		return
+	end
+	local proj = compute_projection(state)
+	if proj.mode ~= "browse" then return end
+	local folder_paths, has_current = current_folder_card_paths(proj)
+	if #folder_paths <= 1 then return end
+
+	local src_idx: number? = nil
+	for i, p in ipairs(folder_paths) do
+		if p == dragged_key then
+			src_idx = i
+			break
+		end
+	end
+	if src_idx == nil then return end
+
+	local adjusted = if has_current then (raw_target - 1) else raw_target
+	local target_idx = math.max(1, math.min(#folder_paths, math.floor(adjusted) + 1))
+	if target_idx == src_idx then return end
+
+	local moved = table.remove(folder_paths, src_idx)
+	table.insert(folder_paths, target_idx, moved)
+	save_manual_order(state, proj.resolved_drill_path, folder_paths)
+	ensure_selection_for_view(state, cx, nil, true)
+end
+
+local function move_manual_card(state: any, cx: BlockCx, card_key: string, delta: number)
+	if state.sort_by ~= "manual" or card_key == "" or card_key:sub(1, 12) == "__current__:" then
+		return
+	end
+	local proj = compute_projection(state)
+	if proj.mode ~= "browse" then return end
+	local folder_paths = current_folder_card_paths(proj)
+	if #folder_paths <= 1 then return end
+
+	local src_idx: number? = nil
+	for i, p in ipairs(folder_paths) do
+		if p == card_key then
+			src_idx = i
+			break
+		end
+	end
+	if src_idx == nil then return end
+
+	local target_idx = math.max(1, math.min(#folder_paths, src_idx + delta))
+	if target_idx == src_idx then return end
+
+	local moved = table.remove(folder_paths, src_idx)
+	table.insert(folder_paths, target_idx, moved)
+	save_manual_order(state, proj.resolved_drill_path, folder_paths)
+	ensure_selection_for_view(state, cx, nil, true)
+end
+
 local block_def: BlockDef<any> = {
 	font = "sans",
 	features = { "edit" },
@@ -3217,6 +3758,11 @@ local block_def: BlockDef<any> = {
 	init = function(cx, args, saved)
 		local root = resolve_initial_root(cx, args, saved)
 		local restore_saved = type(saved) == "table" and same_root(root, saved.root)
+		local sort_by = type(saved) == "table" and validate_sort_by(saved.sort_by) or DEFAULT_SORT_BY
+		local sort_opt = SORT_OPTION_BY_ID[sort_by]
+		local sort_dir = type(saved) == "table" and validate_sort_dir(saved.sort_dir, sort_opt.default_dir) or sort_opt.default_dir
+		local bg_style, drawer_style = read_appearance_prefs()
+		local manual_orders = read_manual_orders()
 
 		local state: any = {
 			root = root,
@@ -3224,6 +3770,12 @@ local block_def: BlockDef<any> = {
 			show_hidden = (restore_saved and saved.show_hidden == true) or false,
 			git_only = (restore_saved and saved.git_only == true) or false,
 			compact_cards = type(saved) == "table" and saved.compact_cards == true,
+			sort_by = sort_by,
+			sort_dir = sort_dir,
+			sort_ver = 0,
+			manual_orders = manual_orders,
+			bg_style = bg_style,
+			drawer_style = drawer_style,
 			card_overrides = {},
 			collapse_ver = 0,
 			split_sizes = restore_saved and validate_split_sizes(saved.split_sizes) or { 0.60, 0.40 },
@@ -3499,6 +4051,17 @@ local block_def: BlockDef<any> = {
 			return
 		end
 
+		if act == "sync-appearance" then
+			local bg, dr = val:match("^([^|]+)|([^|]+)$")
+			if bg and BG_OPTION_BY_ID[bg] and dr and DRAWER_OPTION_BY_ID[dr] then
+				state.bg_style = bg
+				state.drawer_style = dr
+			else
+				state.bg_style, state.drawer_style = read_appearance_prefs()
+			end
+			return
+		end
+
 		if act == "clear" then
 			state.query = ""
 			state.search_cursor = 0
@@ -3559,6 +4122,37 @@ local block_def: BlockDef<any> = {
 			return
 		elseif act == "toggle-compact" then
 			toggle_compact_mode(state, cx)
+			return
+		elseif act == "set-sort" and val ~= "" then
+			local opt = SORT_OPTION_BY_ID[val]
+			if opt then
+				state.sort_by = opt.id
+				state.sort_dir = opt.default_dir
+				state.sort_ver = (state.sort_ver or 0) + 1
+				cancel_pending_drawer(state)
+				ensure_selection_for_view(state, cx, nil, true)
+			end
+			return
+		elseif act == "set-sort-dir" and (val == "asc" or val == "desc") then
+			state.sort_dir = val
+			state.sort_ver = (state.sort_ver or 0) + 1
+			cancel_pending_drawer(state)
+			ensure_selection_for_view(state, cx, nil, true)
+			return
+		elseif act == "reorder-cards" then
+			handle_reorder_cards(state, ev, cx)
+			return
+		elseif act == "move-card-up" and val ~= "" then
+			move_manual_card(state, cx, val, -1)
+			return
+		elseif act == "move-card-down" and val ~= "" then
+			move_manual_card(state, cx, val, 1)
+			return
+		elseif act == "pick-bg" then
+			cx:open(encode_link("pick_bg", { block_pane = cx.pane }))
+			return
+		elseif act == "pick-drawer" then
+			cx:open(encode_link("pick_drawer", { block_pane = cx.pane }))
 			return
 		elseif act == "toggle-card-collapse" and val ~= "" then
 			local card_kind = val:sub(1, 12) == "__current__:" and "current" or "folder"
@@ -3683,6 +4277,8 @@ local block_def: BlockDef<any> = {
 			show_hidden = state.show_hidden,
 			git_only = state.git_only,
 			compact_cards = state.compact_cards,
+			sort_by = state.sort_by,
+			sort_dir = state.sort_dir,
 			split_sizes = state.split_sizes,
 		}
 	end,

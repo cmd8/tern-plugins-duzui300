@@ -353,6 +353,15 @@ local function apply_appearance(prefs: AppearancePrefs)
 	pcall(tern.css, "appearance", table.concat(parts, "\n"))
 end
 
+local function broadcast_sync_appearance(cx: WindowCx, prefs: AppearancePrefs)
+	local payload = prefs.bg_style .. "|" .. prefs.drawer_style
+	for _, p in ipairs(cx.session:panes()) do
+		if p.block == KIND then
+			send_block_action(cx, p.pane, "sync-appearance", payload)
+		end
+	end
+end
+
 local function open_style_picker(
 	cx: WindowCx,
 	title: string,
@@ -389,6 +398,7 @@ local function open_style_picker(
 				local message = on_pick(prefs, opt)
 				local ok_save, save_err = pcall(tern.kv.set, KV_APPEARANCE_KEY, prefs)
 				apply_appearance(prefs)
+				broadcast_sync_appearance(cx2, prefs)
 				if ok_save then
 					cx2:toast("info", "Bosquejo", message)
 				else
@@ -397,6 +407,22 @@ local function open_style_picker(
 				return
 			end
 		end
+	end)
+end
+
+local function open_bg_style_picker(cx: WindowCx)
+	local prefs = load_appearance()
+	open_style_picker(cx, "Bosquejo: Background Style…", BG_STYLES, prefs.bg_style, function(next_prefs: AppearancePrefs, opt: StyleOption): string
+		next_prefs.bg_style = opt.id
+		return "Background style: " .. opt.label
+	end)
+end
+
+local function open_drawer_style_picker(cx: WindowCx)
+	local prefs = load_appearance()
+	open_style_picker(cx, "Bosquejo: Preview Drawer Style…", DRAWER_STYLES, prefs.drawer_style, function(next_prefs: AppearancePrefs, opt: StyleOption): string
+		next_prefs.drawer_style = opt.id
+		return "Preview drawer style: " .. opt.label
 	end)
 end
 
@@ -427,13 +453,7 @@ tern.command({
 	title = "Bosquejo: Background Style…",
 	icon = "layers",
 	group = "Bosquejo",
-	run = function(cx: WindowCx)
-		local prefs = load_appearance()
-		open_style_picker(cx, "Bosquejo: Background Style…", BG_STYLES, prefs.bg_style, function(next_prefs: AppearancePrefs, opt: StyleOption): string
-			next_prefs.bg_style = opt.id
-			return "Background style: " .. opt.label
-		end)
-	end,
+	run = open_bg_style_picker,
 })
 
 tern.command({
@@ -441,13 +461,7 @@ tern.command({
 	title = "Bosquejo: Preview Drawer Style…",
 	icon = "layers",
 	group = "Bosquejo",
-	run = function(cx: WindowCx)
-		local prefs = load_appearance()
-		open_style_picker(cx, "Bosquejo: Preview Drawer Style…", DRAWER_STYLES, prefs.drawer_style, function(next_prefs: AppearancePrefs, opt: StyleOption): string
-			next_prefs.drawer_style = opt.id
-			return "Preview drawer style: " .. opt.label
-		end)
-	end,
+	run = open_drawer_style_picker,
 })
 
 tern.files.button({
@@ -584,6 +598,10 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 			end
 			send_block_action(cx2, pane_id, "set-root", trimmed)
 		end)
+	elseif op == "pick_bg" then
+		open_bg_style_picker(cx)
+	elseif op == "pick_drawer" then
+		open_drawer_style_picker(cx)
 	end
 
 	return { handled = true }

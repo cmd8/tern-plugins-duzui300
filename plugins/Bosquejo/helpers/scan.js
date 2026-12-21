@@ -302,7 +302,7 @@ function compareNamesCI(a, b) {
   return 0;
 }
 
-function createDirNode(relPath, name, parent) {
+function createDirNode(relPath, name, parent, birthtimeMs, mtimeMs) {
   return {
     path: relPath,
     name,
@@ -312,6 +312,9 @@ function createDirNode(relPath, name, parent) {
     directCount: 0,
     totalFiles: 0,
     dirtyCount: 0,
+    totalBytes: 0,
+    latestMtimeMs: Math.trunc(mtimeMs || 0),
+    birthtimeMs: Math.trunc(birthtimeMs || 0),
     depth: 1,
     composition: { code: 0, doc: 0, media: 0, config: 0, other: 0 },
   };
@@ -383,7 +386,13 @@ function main() {
   const gitInfo = readGitStatus(resolvedRoot);
 
   const nodes = Object.create(null);
-  const rootNode = createDirNode("", rootName, null);
+  const rootNode = createDirNode(
+    "",
+    rootName,
+    null,
+    rootStat.birthtimeMs,
+    rootStat.mtimeMs
+  );
   nodes[""] = rootNode;
 
   const queue = [{ relPath: "", absPath: resolvedRoot }];
@@ -452,7 +461,13 @@ function main() {
           truncated = true;
           continue;
         }
-        const childNode = createDirNode(relChild, name, current.relPath);
+        const childNode = createDirNode(
+          relChild,
+          name,
+          current.relPath,
+          lstat.birthtimeMs,
+          lstat.mtimeMs
+        );
         nodes[relChild] = childNode;
         node.childPaths.push(relChild);
         queue.push({ relPath: relChild, absPath: absChild });
@@ -473,6 +488,7 @@ function main() {
           kind,
           size: fileStat.size,
           mtimeMs: Math.trunc(fileStat.mtimeMs),
+          birthtimeMs: Math.trunc(fileStat.birthtimeMs || 0),
           git,
         });
         totalFiles += 1;
@@ -496,11 +512,17 @@ function main() {
     let subTotalFiles = node.directCount;
     let subDirtyCount = 0;
     let subDepth = 1;
+    let totalBytes = 0;
+    let latestMtimeMs = node.latestMtimeMs;
     const comp = node.composition;
 
     for (let f = 0; f < node.files.length; f++) {
       const file = node.files[f];
       if (file.git !== null) subDirtyCount += 1;
+      totalBytes += file.size;
+      if (file.mtimeMs > latestMtimeMs) {
+        latestMtimeMs = file.mtimeMs;
+      }
       comp[file.kind] += 1;
     }
 
@@ -508,6 +530,10 @@ function main() {
       const child = nodes[node.childPaths[c]];
       subTotalFiles += child.totalFiles;
       subDirtyCount += child.dirtyCount;
+      totalBytes += child.totalBytes;
+      if (child.latestMtimeMs > latestMtimeMs) {
+        latestMtimeMs = child.latestMtimeMs;
+      }
       if (child.depth + 1 > subDepth) {
         subDepth = child.depth + 1;
       }
@@ -521,6 +547,8 @@ function main() {
     node.totalFiles = subTotalFiles;
     node.dirtyCount = subDirtyCount;
     node.depth = subDepth;
+    node.totalBytes = totalBytes;
+    node.latestMtimeMs = latestMtimeMs;
 
     node.childPaths.sort((aPath, bPath) => {
       const a = nodes[aPath];

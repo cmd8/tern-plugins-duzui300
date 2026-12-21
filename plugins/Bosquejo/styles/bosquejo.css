@@ -40,6 +40,20 @@
 	padding-bottom: 8px;
 }
 
+.sf-main[data-surface='plugin.bosquejo.explorer'] [data-role~='bq.topbar'] .sf-menu > .sf-menu-trigger.only-ic {
+	align-items: center;
+	display: inline-flex;
+	gap: 0;
+	justify-content: center;
+	min-height: 22px;
+	min-width: 26px;
+	padding: 0 5px;
+}
+
+.sf-main[data-surface='plugin.bosquejo.explorer'] [data-role~='bq.topbar'] .sf-menu > .sf-menu-trigger.only-ic > span {
+	display: none;
+}
+
 .sf-main[data-surface='plugin.bosquejo.explorer'] [data-role~='bq.nav'] {
 	align-items: center;
 	display: flex;
@@ -185,6 +199,14 @@
 
 .sf-main[data-surface='plugin.bosquejo.explorer'] .bq-card-compact {
 	contain-intrinsic-size: auto 115px;
+}
+
+.sf-main[data-surface='plugin.bosquejo.explorer'] .bq-grid.sf-drag > .bq-card {
+	cursor: grab;
+}
+
+.sf-main[data-surface='plugin.bosquejo.explorer'] .bq-grid.sf-dragging > .bq-card {
+	cursor: grabbing;
 }
 
 .sf-main[data-surface='plugin.bosquejo.explorer'] .bq-card-head {

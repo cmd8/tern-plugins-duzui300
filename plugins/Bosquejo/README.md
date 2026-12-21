@@ -14,7 +14,8 @@ Bosquejo is a spatial directory explorer block for Tern. It projects local folde
 
 - **Spatial drill-down cards.** Each directory renders as a card with a file-type composition bar, nested child modules, clickable grandchild chips, and direct file rows. Single-child directory chains collapse into compact paths.
 - **Compact overview mode.** Press `c` or click **Compact** in the top bar to collapse cards into dense module chip summaries and one-line file previews. Expand or collapse any individual card from its right-click menu or by clicking a collapsed card's expand bar.
-- **Git priority sorting.** Directories and files with uncommitted Git changes sort ahead of clean entries. A filter toggle hides clean entries when you only want modified work, and automatically selects the **Diff** preview tab while active.
+- **Multi-mode sorting and manual drag order.** Open the top-right **Settings** menu to sort cards, nested modules, and files by **Git priority**, **Name**, **Size**, **Modified**, **Created**, or **Manual (drag)** with an independent **Ascending** or **Descending** order toggle. **Git priority** keeps uncommitted changes ahead of clean entries, and the **Git** filter hides clean entries while selecting the **Diff** preview tab. In **Manual (drag)** mode, drag folder cards directly on the grid or use **Move earlier** and **Move later** from a card's context menu; custom orders persist per folder in `tern.kv`.
+- **Built-in Settings menu.** Click **Settings** in the top-right bar to switch sort mode, sort order, **Compact overview**, **Show hidden files**, **Background style**, and **Preview drawer** style from one place.
 - **Sibling-jump breadcrumbs.** Click any segment in the breadcrumb bar to climb back up, or open its menu to switch directly to a sibling folder.
 - **Native instant preview.** Selecting a file loads its preview in the right pane (or in a slide-over drawer on narrow panes) using Tern's native code, Markdown, media, and Git diff renderers. Code and Markdown Raw previews display inline Git gutter marks for added, modified, and deleted lines, and tracked diffs compare against `HEAD` to combine staged and unstaged changes.
 - **Fuzzy folder jump.** Press `g` or click **Jump** to open Tern's fuzzy folder picker (`cx:pick`) and jump to any directory in the scanned tree.
@@ -46,10 +47,10 @@ tern plugin list
 
 ## Appearance
 
-Customize Bosquejo's surface and preview drawer live from the Command Palette. Selections persist in `tern.kv` and apply immediately across open Bosquejo panes.
+Customize Bosquejo's surface and preview drawer live from the top-right **Settings** menu (**Appearance**) or from the Command Palette. Selections persist in `tern.kv` and sync immediately across all open Bosquejo panes.
 
-- **Bosquejo: Background Style…** (`plugin.bosquejo.background-style`). Choose **Transparent** (follows Tern window transparency with no extra fill), **Theme (Default)** (matches `--bg-3`), or **Solid** (opaque background even in translucent windows).
-- **Bosquejo: Preview Drawer Style…** (`plugin.bosquejo.drawer-style`). Choose **Solid (Default)** (opaque drawer, 0 MB backdrop VRAM), **Translucent** (semi-transparent without blur, 0 MB backdrop VRAM), **Frosted Blur** (CSS `blur(12px)`, +8 MB VRAM), or **Liquid Glass** (Tern native `glass()` refraction, +12 MB VRAM).
+- **Background style** (`plugin.bosquejo.background-style`). Choose **Transparent** (follows Tern window transparency with no extra fill), **Theme (Default)** (matches `--bg-3`), or **Solid** (opaque background even in translucent windows).
+- **Preview drawer** (`plugin.bosquejo.drawer-style`). Choose **Solid (Default)** (opaque drawer, 0 MB backdrop VRAM), **Translucent** (semi-transparent without blur, 0 MB backdrop VRAM), **Frosted Blur** (CSS `blur(12px)`, +8 MB VRAM), or **Liquid Glass** (Tern native `glass()` refraction, +12 MB VRAM).
 
 ## Keyboard shortcuts
 
@@ -73,7 +74,8 @@ To rename or delete a folder, right-click a folder card header or child module a
 
 - **Click** a file row to select it and open its preview (in the right split on wide panes, or in the slide-over drawer on narrow panes).
 - **Double-click** a file row to open it directly in a separate pane beside Bosquejo without flashing or leaving the narrow preview drawer open.
-- **Right-click** a file row, folder card header, or child module to open its context menu. Folder cards include **Collapse card** and **Expand card** actions at the top of the menu, and collapsed cards also offer an expand bar at the bottom of the card body.
+- **Right-click** a file row, folder card header, or child module to open its context menu. Folder cards include **Collapse card** and **Expand card** actions at the top of the menu, plus **Move earlier** and **Move later** when **Manual (drag)** sort is active. Collapsed cards also offer an expand bar at the bottom of the card body.
+- **Drag** folder cards on the grid when **Manual (drag)** sort is selected in **Settings** to set a custom per-folder card order. The **Current folder** card stays pinned first.
 
 ## Rename and two-step delete safety
 
