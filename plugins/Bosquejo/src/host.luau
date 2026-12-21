@@ -2,6 +2,7 @@ local ui = tern.ui
 local DIR = tern.plugin.dir
 
 local WIDE_COLS = 115
+local WIDE_SETTLE_MS = 240
 local SUB_CLAMP = 5
 local CHIP_CLAMP = 6
 local COMPACT_CHIP_CLAMP = 8
@@ -1563,6 +1564,20 @@ local function clear_preview_cache(state: any)
 	state.preview_cache_order = {}
 end
 
+local function is_wide_layout(state: any, cols_override: number?): boolean
+	if cols_override ~= nil then
+		return cols_override >= WIDE_COLS
+	end
+	return state.layout_wide == true
+end
+
+local function cancel_wide_settle(state: any)
+	if state.wide_settle_timer then
+		cancel_timer(state, state.wide_settle_timer)
+		state.wide_settle_timer = nil
+	end
+end
+
 local function cancel_pending_drawer(state: any)
 	if state.pending_drawer_timer then
 		cancel_timer(state, state.pending_drawer_timer)
@@ -1840,7 +1855,7 @@ local function load_preview(state: any, cx: BlockCx, rel_path: string, force: bo
 end
 
 local function select_file(state: any, cx: BlockCx, rel_path: string, open_drawer_if_narrow: boolean)
-	local narrow = (cx.cols or 80) < WIDE_COLS
+	local narrow = not is_wide_layout(state)
 	if open_drawer_if_narrow and narrow and not state.narrow_preview_open then
 		cancel_pending_drawer(state)
 		state.selected_path = rel_path
@@ -1849,7 +1864,7 @@ local function select_file(state: any, cx: BlockCx, rel_path: string, open_drawe
 			state.pending_drawer_timer = nil
 			local target = state.pending_drawer_path
 			state.pending_drawer_path = nil
-			if not target or state.selected_path ~= target or not pane_alive(cx.pane) or state.modal ~= nil or (cx.cols or 80) >= WIDE_COLS then
+			if not target or state.selected_path ~= target or not pane_alive(cx.pane) or state.modal ~= nil or is_wide_layout(state) then
 				return
 			end
 			state.narrow_preview_open = true
@@ -1870,7 +1885,7 @@ end
 local function ensure_selection_for_view(state: any, cx: BlockCx, cols_override: number?, debounce_auto: boolean?)
 	if not state.snapshot then return end
 	local proj = compute_projection(state)
-	local wide = (cols_override or cx.cols or 80) >= WIDE_COLS
+	local wide = is_wide_layout(state, cols_override)
 	local preview_visible = wide or state.narrow_preview_open
 	local selected_missing = state.selected_path ~= nil and not is_path_visible(proj, state.selected_path)
 
@@ -2096,7 +2111,7 @@ local function trigger_scan(state: any, cx: BlockCx, refresh_preview: boolean?, 
 		if state.selected_path and not find_file(snap, state.selected_path) then
 			clear_selection(state)
 		elseif state.selected_path and (refresh_preview or (is_silent and selected_changed)) then
-			local wide = (cx.cols or 80) >= WIDE_COLS
+			local wide = is_wide_layout(state)
 			if wide or state.narrow_preview_open then
 				load_preview(state, cx, state.selected_path, true)
 			else
@@ -3749,6 +3764,7 @@ end
 
 local function cleanup_state(state: any)
 	mounted_states[state] = nil
+	cancel_wide_settle(state)
 	stop_scan(state)
 	stop_preview(state)
 	if state.children then
@@ -3891,6 +3907,7 @@ local block_def: BlockDef<any> = {
 		local sort_dir = type(saved) == "table" and validate_sort_dir(saved.sort_dir, sort_opt.default_dir) or sort_opt.default_dir
 		local bg_style, drawer_style = read_appearance_prefs()
 		local manual_orders = read_manual_orders()
+		local initial_wide = (cx.cols or 80) >= WIDE_COLS
 
 		local state: any = {
 			root = root,
@@ -3913,7 +3930,9 @@ local block_def: BlockDef<any> = {
 			expanded_cards = {},
 			expanded_ver = 0,
 			_proj_cache = nil,
-			last_wide = (cx.cols or 80) >= WIDE_COLS,
+			last_wide = initial_wide,
+			layout_wide = initial_wide,
+			wide_settle_timer = nil,
 			selected_path = nil,
 			narrow_preview_open = false,
 			pending_drawer_timer = nil,
@@ -3960,8 +3979,8 @@ local block_def: BlockDef<any> = {
 		return t
 	end,
 
-	view = function(state, cx)
-		local wide = (cx.cols or 80) >= WIDE_COLS
+	view = function(state, _cx)
+		local wide = is_wide_layout(state)
 		local proj = compute_projection(state)
 		local topbar = build_topbar(state)
 		local nav = build_breadcrumb_bar(state, proj, wide)
@@ -4003,12 +4022,25 @@ local block_def: BlockDef<any> = {
 	end,
 
 	resize = function(state, cols, _rows, cx)
-		local wide = cols >= WIDE_COLS
-		local prev_wide = state.last_wide
-		state.last_wide = wide
-		if wide ~= prev_wide then
-			ensure_selection_for_view(state, cx, cols, true)
+		local target_wide = cols >= WIDE_COLS
+		state.last_wide = target_wide
+		if target_wide == state.layout_wide then
+			cancel_wide_settle(state)
+			return
 		end
+		cancel_wide_settle(state)
+		state.wide_settle_timer = track_timer(state, WIDE_SETTLE_MS, function()
+			state.wide_settle_timer = nil
+			if not pane_alive(cx.pane) then return end
+			if state.last_wide == state.layout_wide then return end
+			state.layout_wide = state.last_wide
+			if state.layout_wide then
+				cancel_pending_drawer(state)
+				state.narrow_preview_open = false
+			end
+			ensure_selection_for_view(state, cx, nil, false)
+			cx:render()
+		end)
 	end,
 
 	key = function(state, k, cx)
