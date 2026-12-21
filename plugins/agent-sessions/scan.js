@@ -13,6 +13,7 @@ const cachePath = pluginDataDir ? path.join(pluginDataDir, 'scan-cache.json') : 
 const CACHE_VERSION = 3;
 const HEAD_BYTES = 262144;
 const TAIL_BYTES = 131072;
+const SAFE_ID = /^[A-Za-z0-9_][A-Za-z0-9._-]*$/;
 const READ_BUF = Buffer.allocUnsafe(HEAD_BYTES);
 const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
 
@@ -596,10 +597,12 @@ for (const proj of readdir(claudeBase)) {
     if (!st) continue;
     const m = cachedMeta(p, st, claudeMeta);
     if (!m) continue;
+    const id = f.name.slice(0, -6);
+    if (!SAFE_ID.test(id)) continue;
     const title = m.title || '';
     emit({
       agent: 'claude',
-      id: f.name.slice(0, -6),
+      id,
       title,
       cwd: m.cwd,
       path: p,
@@ -620,9 +623,11 @@ for (const proj of readdir(piBase)) {
     if (!st) continue;
     const m = cachedMeta(p, st, piMeta);
     if (!m) continue;
+    const id = String(m.id || f.name.replace(/^.*_/, '').replace(/\.jsonl$/, ''));
+    if (!SAFE_ID.test(id)) continue;
     emit({
       agent: 'pi',
-      id: m.id || f.name.replace(/^.*_/, '').replace(/\.jsonl$/, ''),
+      id,
       title: m.title || '',
       cwd: m.cwd,
       path: p,
@@ -643,9 +648,11 @@ for (const proj of readdir(ompBase)) {
     if (!st) continue;
     const m = cachedMeta(p, st, ompMeta);
     if (!m || !m.id) continue;
+    const id = String(m.id);
+    if (!SAFE_ID.test(id)) continue;
     emit({
       agent: 'omp',
-      id: m.id,
+      id,
       title: m.title || '',
       cwd: m.cwd,
       path: p,
@@ -664,7 +671,8 @@ if (carlyBase) {
     if (!st) continue;
     const m = cachedMeta(p, st, carlyMeta);
     if (!m) continue;
-    const id = m.id || f.name.replace(/\.jsonl$/, '').split('_').pop();
+    const id = String(m.id || f.name.replace(/\.jsonl$/, '').split('_').pop());
+    if (!SAFE_ID.test(id)) continue;
     emit({
       agent: 'carly',
       id,
@@ -699,7 +707,7 @@ if (sqlite) {
     try { if (db) db.close(); } catch {}
     for (const r of rows) {
       const id = r.conversation_id;
-      if (!id || !/^[A-Za-z0-9._-]+$/.test(id)) continue;
+      if (!id || typeof id !== 'string' || !SAFE_ID.test(id)) continue;
       const brain = path.join(root, 'brain', id);
       const akey = root + '|' + id;
       const lastMod = r.last_modified_time ?? '';

@@ -12,8 +12,8 @@ A Tern plugin block that unifies Claude Code, Antigravity, Pi, omp and Carly ses
 
 - **Native Tern block (`agent-sessions.manager`)**: opens in `font = "sans"` with keyboard navigation (`Up`/`Down`, `Enter`, `/`, `r`, `Escape`), a sticky dock with inline search, glass confirmation modals and a responsive side-by-side master-detail split when the pane is at least 110 columns wide.
 - **Instant recent view**: opens directly into expanded `Today`, `Yesterday`, `This Week` and `Older` groups with relative timestamps, 1-click grouping (`Recent | Agent | Folder | Tag`), segmented agent filter tabs (`All | Claude | Agy | omp | Pi | Carly`) and a 1-click **This folder** filter seeded from the focused pane.
-- **Fast streaming scan with persistent cache**: `scan.js --ndjson` streams sessions incrementally as each store finishes and caches `(mtimeMs, size)` metadata in `scan-cache.json` under `tern.plugin.data` so unchanged `.jsonl` files are not re-parsed.
-- **Live agent awareness**: active agent panes show a live status dot and a **Focus** button instead of spawning duplicates.
+- **Fast streaming scan with persistent cache**: `scan.js --ndjson` streams sessions incrementally as each store finishes and caches `(mtimeMs, size)` file metadata and Antigravity conversation summaries in `scan-cache.json` under `tern.plugin.data` so unchanged sessions are not re-parsed.
+- **Live agent awareness & automatic sync**: active agent panes show a live status dot and a **Focus** button instead of spawning duplicates, and the session list and live indicators refresh automatically as agent panes open, finish turns, and close.
 - **ACP chat by default, vanilla TUI on demand**: resuming Claude Code or Antigravity sessions opens in Tern ACP chat (`tern acp`), and omp sessions open in Tern native chat (`omp --resume`). Click the compact terminal button beside **Resume** (or **TUI** in the detail bar / **Resume as TUI** in the context menu) to launch the vanilla terminal TUI via `tern plain`.
 - **Safe by default**:
   - Resumed sessions default to **Safe resume** (permission prompts enabled). Toggle **Bypass permissions** in the dock to opt into skip-permission flags for both ACP and TUI launches, persisted in `tern.kv`.
@@ -77,10 +77,10 @@ Carly discovers these exports via `help("plugins.agent-sessions")`:
 ## Architecture
 
 - `host.luau`: defines the `agent-sessions.manager` block, streams `scan.js --ndjson`, manages inline search, master-detail layout, safe Markdown transcripts and modal batch deletes, and persists metadata in `tern.kv`.
-- `window.luau`: registers palette commands, `tern-agent-sessions://` link routing (named resume tabs with missing-folder fallback, OS-aware shell quoting for copy, native rename/tag prompts, Carly handoff), debounced live-agent tracking, the `recent` widget-bar card and Carly exports.
+- `window.luau`: registers palette commands, `tern-agent-sessions://` link routing (origin-checked, named resume tabs with missing-folder fallback, OS-aware shell quoting for copy, native rename/tag prompts, Carly handoff), debounced live-agent tracking with automatic open/finish/close sync, the `recent` widget-bar card and Carly exports.
 - `styles/sessions.css`: surface-scoped styles using Tern theme variables.
-- `scan.js`: scans the five stores, normalizes Windows drive casing, reads both head and tail for late-appended titles, caches `(mtimeMs, size)` metadata in `scan-cache.json`, and supports both JSON array and `--ndjson` output.
-- `transcript.js`: renders transcripts to Markdown with fence-safe truncation at 8 KB per message and 160 KB total, inline tool-call summaries, numeric Antigravity chunk sorting and tail reading for transcripts over 8 MB.
+- `scan.js`: scans the five stores, normalizes Windows drive casing, reads both head and tail for late-appended titles, caches `(mtimeMs, size)` file metadata and Antigravity summaries in `scan-cache.json`, and supports both JSON array and `--ndjson` output.
+- `transcript.js`: renders transcripts to Markdown with fence-safe truncation at 8 KB per message and a newest-turn 160 KB preview cap, inline tool-call summaries, numeric Antigravity chunk sorting and tail reading for transcripts over 8 MB.
 - `delete.js`: deletes single sessions (argv) or batch lists (`--batch` JSON stdin), cleans both Antigravity roots (`antigravity` and `antigravity-cli`), and skips `conversation_summaries` DB removal if disk deletion fails.
 - `tags.js`: read-only migration helper (`tags.js export`) that imports legacy `tags.db` entries into `tern.kv` once.
 
@@ -88,7 +88,7 @@ Carly discovers these exports via `help("plugins.agent-sessions")`:
 
 - Agent session formats are internal to each tool and can change across releases. Parsers tolerate malformed lines and skip unreadable files.
 - Antigravity conversations without a `.system_generated` transcript show their summary title and no messages.
-- Transcripts are capped at 8 KB per message and 160 KB total in the viewer (with automatic fence closing). Use **Copy path** to open the full raw file.
+- Transcripts are capped at 8 KB per message and keep the newest turns within 160 KB total in the viewer (with automatic fence closing). Use **Copy path** to open the full raw file.
 - Deleting a session whose files are currently locked by a running agent fails safely without removing the summary database row.
 
 ## License

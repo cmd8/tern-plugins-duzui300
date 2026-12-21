@@ -2,7 +2,7 @@ local DIR = tern.plugin.dir
 local DATA_DIR = tern.plugin.data
 local BLOCK_KIND = "agent-sessions.manager"
 local LINK_PREFIX = "tern-agent-sessions://"
-local SAFE_ID = "^[%w%-_%.]+$"
+local SAFE_ID = "^[%w_][%w%-_%.]*$"
 local RECENT_CACHE_MAX = 40
 
 local AGENT_LABEL = {
@@ -54,6 +54,19 @@ local function normalize_path(p: string?): string
 		end
 	end
 	return s
+end
+
+local function path_key(p: string?): string
+	local norm = normalize_path(p)
+	if tern.runtime.os == "windows" then
+		return norm:lower()
+	end
+	return norm
+end
+
+local function single_line(s: any): string
+	if type(s) ~= "string" then return "" end
+	return trim(s:gsub("[\r\n]+", " "))
 end
 
 local function cut_chars(t: string?, maxc: number): string
@@ -468,19 +481,28 @@ local function resume_cmd(agent: string, id: string, bypass: boolean, mode: stri
 	return entry.cmd .. sid
 end
 
-local function shell_quote_dir(shell: string?, cwd: string): string
+local function shell_kind(shell: string?): "cmd" | "pwsh" | "posix"
 	local base = ((shell or ""):match("[^\\/]+$") or shell or ""):lower()
-	if base:find("cmd", 1, true) then
-		return 'cd /d "' .. cwd .. '"'
+	if base == "cmd" or base == "cmd.exe" then
+		return "cmd"
 	elseif base:find("pwsh", 1, true) or base:find("powershell", 1, true) then
-		return "Set-Location -LiteralPath '" .. cwd:gsub("'", "''") .. "'"
+		return "pwsh"
 	elseif base:find("bash", 1, true) or base:find("zsh", 1, true) or base:find("fish", 1, true) or base == "sh" then
-		return "cd '" .. cwd:gsub("'", "'\\''") .. "'"
+		return "posix"
 	end
-	if tern.runtime.os == "windows" then
-		return "Set-Location -LiteralPath '" .. cwd:gsub("'", "''") .. "'"
+	return tern.runtime.os == "windows" and "pwsh" or "posix"
+end
+
+local function shell_quote_dir(shell: string?, cwd: string): string
+	local clean_cwd = cwd:gsub("[\r\n]+", "")
+	local kind = shell_kind(shell)
+	if kind == "cmd" then
+		local escaped = clean_cwd:gsub('"', ""):gsub("%%", "%%%%")
+		return 'cd /d "' .. escaped .. '"'
+	elseif kind == "pwsh" then
+		return "Set-Location -LiteralPath '" .. clean_cwd:gsub("'", "''") .. "'"
 	end
-	return "cd '" .. cwd:gsub("'", "'\\''") .. "'"
+	return "cd '" .. clean_cwd:gsub("'", "'\\''") .. "'"
 end
 
 local function program_to_agent(program: string?, command: string?): string?
@@ -492,15 +514,30 @@ local function program_to_agent(program: string?, command: string?): string?
 	return nil
 end
 
+local function contains_id_token(hay: string, sid: string): boolean
+	if #sid < 6 then return false end
+	local start = 1
+	while true do
+		local i, j = hay:find(sid, start, true)
+		if not i or not j then return false end
+		local before_ok = (i == 1) or (hay:sub(i - 1, i - 1):match("[%w_%-]") == nil)
+		local after_ok = (j == #hay) or (hay:sub(j + 1, j + 1):match("[%w_%-]") == nil)
+		if before_ok and after_ok then
+			return true
+		end
+		start = i + 1
+	end
+end
+
 local function match_live_panes_by_id(rows: { any }, live_list: { any }): ({ [string]: number }, { [number]: boolean })
 	local map: { [string]: number } = {}
 	local claimed_pane: { [number]: boolean } = {}
 	for _, s in ipairs(rows) do
 		local sid = s.id or ""
-		if sid ~= "" then
+		if #sid >= 6 then
 			for _, live in ipairs(live_list) do
 				local hay = (live.command or "") .. " " .. (live.title or "")
-				if hay:find(sid, 1, true) then
+				if contains_id_token(hay, sid) then
 					map[key_of(s)] = live.pane
 					claimed_pane[live.pane] = true
 					break
@@ -515,15 +552,15 @@ local function match_newest_session_per_agent_cwd(rows: { any }, live_list: { an
 	local claimed_bucket: { [string]: boolean } = {}
 	for _, s in ipairs(rows) do
 		local k = key_of(s)
-		local scwd = normalize_path(s.cwd)
+		local scwd = path_key(s.cwd)
 		if not map[k] and scwd ~= "" then
-			local bucket = (s.agent or "") .. "|" .. scwd:lower()
+			local bucket = (s.agent or "") .. "|" .. scwd
 			if not claimed_bucket[bucket] then
 				for _, live in ipairs(live_list) do
 					if not claimed_pane[live.pane] then
 						local la = program_to_agent(live.program, live.command)
-						local lcwd = normalize_path(live.cwd)
-						if la == s.agent and lcwd ~= "" and lcwd:lower() == scwd:lower() then
+						local lcwd = path_key(live.cwd)
+						if la == s.agent and lcwd ~= "" and lcwd == scwd then
 							map[k] = live.pane
 							claimed_pane[live.pane] = true
 							claimed_bucket[bucket] = true
@@ -658,17 +695,22 @@ local function resume_session(cx: WindowCx, s: any, bypass_override: boolean?, m
 end
 
 local function handoff_to_carly(cx: WindowCx, s: any)
-	local title = trim(s.title) ~= "" and trim(s.title) or display_title_of(s)
+	local title = single_line(s.title)
+	if title == "" then title = single_line(display_title_of(s)) end
+	local agent_str = single_line(s.agent)
+	local id_str = single_line(s.id)
+	local cwd_str = single_line(s.cwd)
+	local path_str = single_line(s.path)
 	local lines = {
-		"Continue from this previous " .. (AGENT_LABEL[s.agent] or s.agent or "agent") .. " session:",
+		"Continue from this previous " .. (AGENT_LABEL[agent_str] or (agent_str ~= "" and agent_str or "agent")) .. " session:",
 		"- Title: " .. title,
-		"- Agent: " .. tostring(s.agent or "") .. " (id: " .. tostring(s.id or "") .. ")",
+		"- Agent: " .. agent_str .. " (id: " .. id_str .. ")",
 	}
-	if s.cwd and s.cwd ~= "" then
-		lines[#lines + 1] = "- Folder: " .. s.cwd
+	if cwd_str ~= "" then
+		lines[#lines + 1] = "- Folder: " .. cwd_str
 	end
-	if s.path and s.path ~= "" then
-		lines[#lines + 1] = "- Transcript: " .. s.path
+	if path_str ~= "" then
+		lines[#lines + 1] = "- Transcript: " .. path_str
 	end
 	lines[#lines + 1] = 'Read its transcript via `plugins["agent-sessions"].transcript(agent, path)` if helpful, then summarize where it left off and ask how I want to proceed.'
 	cx:ask_carly(table.concat(lines, "\n"))
@@ -951,11 +993,13 @@ local function quick_resume(cx: WindowCx)
 end
 
 local function decode_link_payload(url: string): (string, any)
-	local rest = url:sub(#LINK_PREFIX + 1)
+	local clean_url = url:gsub("#.*$", "")
+	local rest = clean_url:sub(#LINK_PREFIX + 1)
 	local action, query = rest:match("^([^?]+)%??(.*)$")
-	action = action or ""
+	action = (action or ""):gsub("/+$", "")
 	query = query or ""
-	local p_b64 = query:match("p=([^&]+)")
+	local anchored = "&" .. query
+	local p_b64 = anchored:match("&p=([^&]+)")
 	if p_b64 then
 		local okb, raw = pcall(tern.base64.decode, p_b64)
 		if okb and raw then
@@ -963,7 +1007,7 @@ local function decode_link_payload(url: string): (string, any)
 			if okj then return action, data end
 		end
 	end
-	local pane_str = query:match("pane=(%d+)")
+	local pane_str = anchored:match("&pane=(%d+)")
 	if pane_str then
 		return action, { pane = tonumber(pane_str) }
 	end
@@ -974,24 +1018,33 @@ tern.route.link(function(link, cx)
 	if link.url:sub(1, #LINK_PREFIX) ~= LINK_PREFIX then
 		return nil
 	end
+	local src = cx.session:pane(link.pane)
+	if not src or src.block ~= BLOCK_KIND then
+		return nil
+	end
 	local action, data = decode_link_payload(link.url)
 	if type(data) ~= "table" then data = {} end
 
 	if action == "resume" then
-		resume_session(cx, data, data.bypass, data.mode)
+		resume_session(cx, data, bypass_enabled(), data.mode)
 	elseif action == "copy_cmd" then
-		local bypass = if data.bypass ~= nil then data.bypass else bypass_enabled()
+		local bypass = bypass_enabled()
 		local mode = normalize_resume_mode(data.mode)
 		local cmd = resume_cmd(data.agent or "", data.id or "", bypass, mode)
 		if cmd then
-			local cwd = normalize_path(data.cwd)
-			local prefix = ""
+			local cwd = normalize_path(data.cwd):gsub("[\r\n]+", "")
+			local full_cmd = cmd
 			if cwd ~= "" then
 				local shell = ""
 				pcall(function() shell = tostring(cx.settings:get("shell") or "") end)
-				prefix = shell_quote_dir(shell, cwd) .. "\n"
+				local cd_cmd = shell_quote_dir(shell, cwd)
+				if shell_kind(shell) == "pwsh" then
+					full_cmd = cd_cmd .. "; if ($?) { " .. cmd .. " }"
+				else
+					full_cmd = cd_cmd .. " && " .. cmd
+				end
 			end
-			cx:copy(prefix .. cmd)
+			cx:copy(full_cmd)
 			cx:toast("info", mode == "tui" and "Copied TUI resume command" or "Copied resume command", cmd)
 		elseif data.path and data.path ~= "" then
 			cx:copy(data.path)
@@ -1002,7 +1055,11 @@ tern.route.link(function(link, cx)
 			focus_pane(cx, data.pane)
 		end
 	elseif action == "prompt_rename" then
-		local k = key_of(data)
+		local sid = safe_id(data.id)
+		if type(data.agent) ~= "string" or AGENT_LABEL[data.agent] == nil or not sid then
+			return { handled = true }
+		end
+		local k = data.agent .. ":" .. sid
 		local map = kv_table("aliases_tags")
 		local cur = type(map[k]) == "table" and map[k] or { alias = "", tags = {} }
 		cx:prompt({
@@ -1027,7 +1084,11 @@ tern.route.link(function(link, cx)
 			tern.chrome.refresh()
 		end)
 	elseif action == "prompt_tags" then
-		local k = key_of(data)
+		local sid = safe_id(data.id)
+		if type(data.agent) ~= "string" or AGENT_LABEL[data.agent] == nil or not sid then
+			return { handled = true }
+		end
+		local k = data.agent .. ":" .. sid
 		local map = kv_table("aliases_tags")
 		local cur = type(map[k]) == "table" and map[k] or { alias = "", tags = {} }
 		local cur_tags = type(cur.tags) == "table" and cur.tags or {}
@@ -1321,10 +1382,7 @@ tern.carly.context(function(_cx)
 		msg ..= "; " .. tostring(#active_names) .. " live (" .. table.concat(active_names, ", ") .. ")"
 	end
 	msg ..= ". Exports: recent(limit?), search(query, agent?), transcript(agent, path)."
-	if #msg > 400 then
-		msg = msg:sub(1, 397) .. "..."
-	end
-	return msg
+	return cut_chars(msg, 397)
 end)
 
 tern.carly.export("recent", {
@@ -1458,17 +1516,22 @@ tern.carly.export("transcript", {
 	if type(file_path) ~= "string" or trim(file_path) == "" then
 		error("path is required")
 	end
-	tern.process.run(
-		{ "node", DIR .. "/transcript.js", "--agent", trim(agent), "--path", file_path },
-		{ timeout_ms = 25000 },
-		function(r)
-			if call.cancelled then return end
-			if r.status ~= 0 then
-				call:fail("transcript failed: " .. (r.stderr or ""):sub(1, 200))
-				return
+	local ok, err = pcall(function()
+		tern.process.run(
+			{ "node", DIR .. "/transcript.js", "--agent", trim(agent):lower(), "--path", file_path },
+			{ timeout_ms = 25000 },
+			function(r)
+				if call.cancelled then return end
+				if r.status ~= 0 then
+					call:fail("transcript failed: " .. (r.stderr or ""):sub(1, 200))
+					return
+				end
+				call:reply(r.stdout or "")
 			end
-			call:reply(r.stdout or "")
-		end
-	)
+		)
+	end)
+	if not ok then
+		error("transcript failed: " .. tostring(err):sub(1, 200))
+	end
 	return call:wait(30000)
 end)

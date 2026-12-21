@@ -31,15 +31,24 @@ try {
   process.exit(1);
 }
 
+function isNoSuchTable(err) {
+  return /no such table/i.test(String((err && err.message) || err || ''));
+}
+
 let db;
 try {
   db = new DatabaseSync(dbPath, { readOnly: true });
+  db.exec('PRAGMA busy_timeout = 3000');
   const aliasesTags = {};
   const hiddenMap = {};
   const hiddenList = [];
 
   try {
     for (const r of db.prepare('select agent, id, alias, tags from tags').all()) {
+      if (r.agent == null || r.id == null) continue;
+      const agent = String(r.agent).trim();
+      const id = String(r.id).trim();
+      if (!agent || !id) continue;
       let parsedTags = [];
       try {
         const arr = JSON.parse(r.tags || '[]');
@@ -47,18 +56,26 @@ try {
       } catch {}
       const alias = String(r.alias || '').trim();
       if (alias !== '' || parsedTags.length > 0) {
-        aliasesTags[r.agent + ':' + r.id] = { alias, tags: parsedTags };
+        aliasesTags[agent + ':' + id] = { alias, tags: parsedTags };
       }
     }
-  } catch {}
+  } catch (e) {
+    if (!isNoSuchTable(e)) throw e;
+  }
 
   try {
     for (const r of db.prepare('select agent, id from hidden').all()) {
-      const k = r.agent + ':' + r.id;
+      if (r.agent == null || r.id == null) continue;
+      const agent = String(r.agent).trim();
+      const id = String(r.id).trim();
+      if (!agent || !id) continue;
+      const k = agent + ':' + id;
       hiddenMap[k] = true;
       hiddenList.push(k);
     }
-  } catch {}
+  } catch (e) {
+    if (!isNoSuchTable(e)) throw e;
+  }
 
   if (cmd === 'get') {
     process.stdout.write(JSON.stringify(aliasesTags));

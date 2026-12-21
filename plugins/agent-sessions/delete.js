@@ -6,7 +6,15 @@ const os = require('os');
 
 const args = process.argv.slice(2);
 const home = process.env.USERPROFILE || process.env.HOME || os.homedir();
-const SAFE_ID = /^[A-Za-z0-9._-]+$/;
+const SAFE_ID = /^[A-Za-z0-9_][A-Za-z0-9._-]*$/;
+
+function nameEq(a, b) {
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+function nameEndsWith(a, suffix) {
+  return process.platform === 'win32' ? a.toLowerCase().endsWith(suffix.toLowerCase()) : a.endsWith(suffix);
+}
 
 function arg(name, def) {
   const i = args.indexOf('--' + name);
@@ -84,16 +92,6 @@ function existsOrSymlink(x) {
   }
 }
 
-function carlySessionsDir() {
-  const candidates = [];
-  if (process.env.TERN_BLOB_DIR) candidates.push(path.join(path.dirname(process.env.TERN_BLOB_DIR), 'carly', 'main', 'sessions'));
-  if (process.env.LOCALAPPDATA) candidates.push(path.join(process.env.LOCALAPPDATA, 'Tern', 'carly', 'main', 'sessions'));
-  if (process.platform === 'darwin') candidates.push(path.join(home, 'Library', 'Application Support', 'Tern', 'carly', 'main', 'sessions'));
-  candidates.push(path.join(process.env.XDG_DATA_HOME || path.join(home, '.local', 'share'), 'Tern', 'carly', 'main', 'sessions'));
-  for (const d of candidates) { try { if (fs.statSync(d).isDirectory()) return d; } catch {} }
-  return '';
-}
-
 function rm(x, errors) {
   if (!x || !existsOrSymlink(x)) return true;
   try {
@@ -166,10 +164,15 @@ function deleteOne(item) {
     return { agent, id, ok: false, errors, warnings };
   }
 
+  const normFile = path.resolve(file);
+  const baseName = path.basename(normFile);
+
   if (agent === 'claude') {
     const root = path.join(home, '.claude', 'projects');
     if (!within(root, file) || !/\.jsonl$/i.test(file)) {
       errors.push('session path is outside the Claude store');
+    } else if (!nameEq(baseName, id + '.jsonl')) {
+      errors.push('session path does not match id');
     } else {
       safeRm(root, file, errors);
       safeRm(root, file.replace(/\.jsonl$/i, ''), errors);
@@ -178,6 +181,8 @@ function deleteOne(item) {
     const root = path.join(home, '.pi', 'agent', 'sessions');
     if (!within(root, file) || !/\.jsonl$/i.test(file)) {
       errors.push('session path is outside the Pi store');
+    } else if (!nameEq(baseName, id + '.jsonl') && !nameEndsWith(baseName, '_' + id + '.jsonl')) {
+      errors.push('session path does not match id');
     } else {
       safeRm(root, file, errors);
     }
@@ -187,6 +192,8 @@ function deleteOne(item) {
     const root = path.join(home, '.omp', 'agent', 'sessions');
     if (!within(root, file) || !/\.jsonl$/i.test(file)) {
       errors.push('session path is outside the omp store');
+    } else if (!nameEq(baseName, id + '.jsonl') && !nameEndsWith(baseName, '_' + id + '.jsonl')) {
+      errors.push('session path does not match id');
     } else {
       safeRm(root, file, errors);
       safeRm(root, file.replace(/\.jsonl$/i, ''), errors);
@@ -196,8 +203,7 @@ function deleteOne(item) {
       path.join(home, '.gemini', 'antigravity'),
       path.join(home, '.gemini', 'antigravity-cli'),
     ];
-    const normFile = path.resolve(file);
-    if (path.basename(normFile) !== id) {
+    if (baseName !== id) {
       errors.push('session path does not match id');
     } else if (!roots.some(root => isAntigravityBrainEntry(root, normFile, id))) {
       errors.push('session path is outside the Antigravity store');
@@ -206,12 +212,15 @@ function deleteOne(item) {
       for (const root of roots) {
         const brainDir = path.join(root, 'brain', id);
         const convDb = path.join(root, 'conversations', id + '.db');
-        let failed = false;
-        if (!safeRm(root, brainDir, errors)) failed = true;
-        if (!safeRm(root, convDb, errors)) failed = true;
+        if (!safeRm(root, convDb, errors)) {
+          rootFailed.add(root);
+          continue;
+        }
         safeRm(root, convDb + '-wal', warnings);
         safeRm(root, convDb + '-shm', warnings);
-        if (failed) rootFailed.add(root);
+        if (!safeRm(root, brainDir, errors)) {
+          rootFailed.add(root);
+        }
       }
       pruneCleanRootSummaries(roots, rootFailed, id, warnings);
     }
@@ -249,6 +258,7 @@ function runBatch() {
   const deleted = results.filter(r => r.ok).length;
   const failed = results.length - deleted;
   process.stdout.write(JSON.stringify({ ok: failed === 0, results, deleted, failed }));
+  if (failed > 0) process.exitCode = 1;
 }
 
 if (args.includes('--batch')) {
@@ -264,4 +274,5 @@ if (args.includes('--batch')) {
   }
   const res = deleteOne({ agent, id, path: file });
   process.stdout.write(JSON.stringify({ ok: res.ok, errors: res.errors, warnings: res.warnings }));
+  if (!res.ok) process.exitCode = 1;
 }

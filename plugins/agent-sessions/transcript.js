@@ -6,6 +6,8 @@ const os = require('os');
 
 const args = process.argv.slice(2);
 const home = process.env.USERPROFILE || process.env.HOME || os.homedir();
+const SAFE_ID = /^[A-Za-z0-9_][A-Za-z0-9._-]*$/;
+const CLAUDE_WRAPPER_TAG = /^<(local-command|command-|system-reminder|task-notification|user-prompt-submit-hook|teammate-message)/i;
 function arg(name, def) {
   const i = args.indexOf('--' + name);
   return i >= 0 ? args[i + 1] : def;
@@ -106,6 +108,7 @@ function validateStoreRoot(agentName, targetPath) {
 
 const agent = arg('agent', '');
 const file = arg('path', '');
+const reqId = arg('id', '');
 const MAX_MESSAGE_BYTES = 8000;
 const MAX_TOTAL_BYTES = 160000;
 const MAX_FILE_READ = 8 * 1024 * 1024;
@@ -113,15 +116,24 @@ const MAX_FILE_READ = 8 * 1024 * 1024;
 const out = [];
 let role = null;
 let buf = [];
-let keepNewestOnOverflow = false;
+let fileWasTrimmed = false;
+let hadOversizedTailRecord = false;
 
 function byteLen(text) {
   return Buffer.byteLength(text, 'utf8');
 }
 
 function cutUtf8(text, max) {
-  const bytes = Buffer.from(text, 'utf8');
-  if (bytes.length <= max) return text;
+  if (max <= 0) return '';
+  let sample = text;
+  if (text.length > max) {
+    let sliceEnd = max;
+    const last = text.charCodeAt(sliceEnd - 1);
+    if (last >= 0xD800 && last <= 0xDBFF) sliceEnd--;
+    sample = text.slice(0, sliceEnd);
+  }
+  const bytes = Buffer.from(sample, 'utf8');
+  if (bytes.length <= max) return sample;
   let end = max;
   while (end > 0 && (bytes[end] & 0xC0) === 0x80) end--;
   return bytes.toString('utf8', 0, end);
@@ -132,7 +144,7 @@ function closeOpenFence(md) {
   let openLen = 0;
   for (const line of md.split('\n')) {
     if (!openChar) {
-      const m = line.match(/^[ \t]{0,3}(`{3,}|~{3,})(.*)$/);
+      const m = line.match(/^[ ]{0,3}(`{3,}|~{3,})(.*)$/);
       if (m) {
         const ch = m[1][0];
         if (ch === '~' || !m[2].includes('`')) {
@@ -141,7 +153,7 @@ function closeOpenFence(md) {
         }
       }
     } else {
-      const m = line.match(/^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/);
+      const m = line.match(/^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/);
       if (m && m[1][0] === openChar && m[1].length >= openLen) {
         openChar = '';
         openLen = 0;
@@ -232,30 +244,47 @@ function renderContentBlocks(c, sep, includeTools) {
   return '';
 }
 
+function readExactSync(fd, buf, len, pos) {
+  let total = 0;
+  while (total < len) {
+    const n = fs.readSync(fd, buf, total, len - total, pos + total);
+    if (n === 0) break;
+    total += n;
+  }
+  return total;
+}
+
 function readTailIfLarge(p, maxBytes) {
   let st;
-  try { st = fs.statSync(p); } catch { return { text: '', trimmed: false }; }
+  try { st = fs.statSync(p); } catch { return { text: '', trimmed: false, singleOversizedRecord: false }; }
   if (st.size <= maxBytes) {
-    try { return { text: fs.readFileSync(p, 'utf8'), trimmed: false }; }
-    catch { return { text: '', trimmed: false }; }
+    try { return { text: fs.readFileSync(p, 'utf8'), trimmed: false, singleOversizedRecord: false }; }
+    catch { return { text: '', trimmed: false, singleOversizedRecord: false }; }
   }
   let fd;
   try {
     fd = fs.openSync(p, 'r');
     const start = st.size - maxBytes;
     const b = Buffer.alloc(maxBytes);
-    const n = fs.readSync(fd, b, 0, maxBytes, start);
+    const n = readExactSync(fd, b, maxBytes, start);
     let raw = b.toString('utf8', 0, n);
     const nl = raw.indexOf('\n');
-    raw = nl >= 0 ? raw.slice(nl + 1) : '';
-    return { text: raw, trimmed: true };
-  } catch { return { text: '', trimmed: false }; }
+    if (nl < 0) {
+      return { text: '', trimmed: true, singleOversizedRecord: true };
+    }
+    raw = raw.slice(nl + 1);
+    if (!raw.trim()) {
+      return { text: '', trimmed: true, singleOversizedRecord: true };
+    }
+    return { text: raw, trimmed: true, singleOversizedRecord: false };
+  } catch { return { text: '', trimmed: false, singleOversizedRecord: false }; }
   finally { if (fd !== undefined) try { fs.closeSync(fd); } catch {} }
 }
 
 function lines(p) {
   const res = readTailIfLarge(p, MAX_FILE_READ);
-  if (res.trimmed) keepNewestOnOverflow = true;
+  if (res.trimmed) fileWasTrimmed = true;
+  if (res.singleOversizedRecord) hadOversizedTailRecord = true;
   return res.text ? res.text.split('\n') : [];
 }
 
@@ -270,7 +299,7 @@ function claude() {
     if (o.isSidechain || o.isMeta) continue;
     if (o.type === 'user' && o.message) {
       const t = renderContentBlocks(o.message.content, '\n\n', false).trim();
-      if (t && !t.startsWith('<') && !isMetaPrompt(t)) add('You', t);
+      if (t && !CLAUDE_WRAPPER_TAG.test(t) && !isMetaPrompt(t)) add('You', t);
     } else if (o.type === 'assistant' && o.message) {
       add('Assistant', renderContentBlocks(o.message.content, '\n\n', true));
     }
@@ -288,26 +317,62 @@ function pi() {
   }
 }
 
+function stripLeadingTag(s, tag) {
+  const open = '<' + tag + '>';
+  if (!s.startsWith(open)) return s;
+  const close = '</' + tag + '>';
+  const idx = s.indexOf(close, open.length);
+  if (idx < 0) return s;
+  return s.slice(idx + close.length).trim();
+}
+
+function stripTrailingTag(s, tag) {
+  const close = '</' + tag + '>';
+  if (!s.endsWith(close)) return s;
+  const open = '<' + tag + '>';
+  const idx = s.lastIndexOf(open);
+  if (idx < 0) return s;
+  if (s.indexOf(close, idx) !== s.length - close.length) return s;
+  return s.slice(0, idx).trim();
+}
+
 function stripMeta(t) {
-  return String(t || '')
-    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, '')
-    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/g, '')
-    .replace(/<\/?USER_REQUEST>/g, '')
-    .trim();
+  let s = String(t || '').trim();
+  let prev;
+  do {
+    prev = s;
+    for (const tag of ['ADDITIONAL_METADATA', 'USER_SETTINGS_CHANGE']) {
+      s = stripLeadingTag(s, tag);
+      s = stripTrailingTag(s, tag);
+    }
+    if (s.startsWith('<USER_REQUEST>') && s.endsWith('</USER_REQUEST>')) {
+      s = s.slice('<USER_REQUEST>'.length, -'</USER_REQUEST>'.length).trim();
+    }
+  } while (s !== prev);
+  return s;
 }
 
 function numericChunkCompare(a, b) {
-  const na = a.match(/\d+/g);
-  const nb = b.match(/\d+/g);
-  if (na && nb) {
-    const len = Math.min(na.length, nb.length);
-    for (let i = 0; i < len; i++) {
-      const diff = Number(na[i]) - Number(nb[i]);
-      if (diff !== 0) return diff;
+  const ta = String(a).match(/\d+|\D+/g) || [];
+  const tb = String(b).match(/\d+|\D+/g) || [];
+  const len = Math.min(ta.length, tb.length);
+  for (let i = 0; i < len; i++) {
+    const pa = ta[i];
+    const pb = tb[i];
+    const da = /^\d+$/.test(pa);
+    const db = /^\d+$/.test(pb);
+    if (da && db) {
+      const ba = BigInt(pa);
+      const bb = BigInt(pb);
+      if (ba !== bb) return ba < bb ? -1 : 1;
+      if (pa.length !== pb.length) return pa.length - pb.length;
+    } else if (da !== db) {
+      return da ? -1 : 1;
+    } else if (pa !== pb) {
+      return pa < pb ? -1 : 1;
     }
-    if (na.length !== nb.length) return na.length - nb.length;
   }
-  return a.localeCompare(b);
+  return ta.length - tb.length;
 }
 
 const AGY_TOOL_TYPES = new Set([
@@ -323,20 +388,20 @@ function agyToolSummary(o) {
   return formatToolCall(name, input);
 }
 
-function agy(storeRoot) {
+function agy() {
   let files = [];
   const single = path.join(file, '.system_generated', 'logs', 'transcript_full.jsonl');
   if (fs.existsSync(single)) {
-    if (within(storeRoot, single)) files = [single];
+    if (within(file, single)) files = [single];
   } else {
     const dir = path.join(file, '.system_generated', 'logs', 'chunks', 'transcript_full');
-    if (within(storeRoot, dir)) {
+    if (within(file, dir)) {
       try {
         files = fs.readdirSync(dir)
           .filter(f => f.endsWith('.jsonl'))
           .sort(numericChunkCompare)
           .map(f => path.join(dir, f))
-          .filter(f => within(storeRoot, f));
+          .filter(f => within(file, f));
       } catch { files = []; }
     }
   }
@@ -347,6 +412,7 @@ function agy(storeRoot) {
   if (files.length === 1) {
     const res = readTailIfLarge(files[0], MAX_FILE_READ);
     trimmed = res.trimmed;
+    if (res.singleOversizedRecord) hadOversizedTailRecord = true;
     selected = [res.text];
   } else {
     let budget = MAX_FILE_READ;
@@ -362,6 +428,7 @@ function agy(storeRoot) {
       } else {
         if (budget > 65536) {
           const res = readTailIfLarge(files[i], budget);
+          if (res.singleOversizedRecord && picked.length === 0) hadOversizedTailRecord = true;
           picked.push(res.text);
         }
         trimmed = true;
@@ -372,7 +439,7 @@ function agy(storeRoot) {
   }
 
   if (trimmed) {
-    keepNewestOnOverflow = true;
+    fileWasTrimmed = true;
   }
 
   for (const chunkText of selected) {
@@ -400,7 +467,13 @@ function agy(storeRoot) {
 }
 
 function carlyContext(t) {
-  return String(t || '').replace(/<context>[\s\S]*?<\/context>/g, '').trim();
+  let s = String(t || '').trim();
+  while (true) {
+    const next = stripLeadingTag(s, 'context');
+    if (next === s) break;
+    s = next;
+  }
+  return s;
 }
 
 function carly() {
@@ -417,41 +490,61 @@ function carly() {
 }
 
 try {
+  if (reqId && !SAFE_ID.test(reqId)) {
+    process.stderr.write('invalid session id\n');
+    process.exit(1);
+  }
   const storeRoot = validateStoreRoot(agent, file);
   if (!storeRoot) {
     process.stderr.write('session path is outside the ' + (agent || 'agent') + ' store\n');
     process.exit(1);
   }
+  if (!fs.existsSync(file)) {
+    process.stderr.write('transcript file not found\n');
+    process.exit(1);
+  }
   if (agent === 'claude') claude();
   else if (agent === 'pi' || agent === 'omp') pi();
-  else if (agent === 'antigravity') agy(storeRoot);
+  else if (agent === 'antigravity') agy();
   else if (agent === 'carly') carly();
   flush();
+
+  const omitNote = '_… earlier messages omitted to fit the 160 KB preview limit …_\n';
   const tailNote = '> _Earlier turns were trimmed because this transcript exceeds 8 MB; showing the most recent turns._\n';
-  if (!out.length) out.push('_No messages found._');
   let text;
-  if (keepNewestOnOverflow) {
-    const budget = MAX_TOTAL_BYTES - byteLen(tailNote) - 4;
-    const kept = [];
-    let used = 0;
-    for (let i = out.length - 1; i >= 0; i--) {
-      const piece = out[i];
-      const len = byteLen(piece) + (kept.length ? 2 : 0);
-      if (used + len <= budget) {
-        kept.push(piece);
-        used += len;
-      } else {
-        if (!kept.length) {
-          kept.push(truncateFenceSafe(piece, Math.max(1024, budget), '\n\n… (truncated)'));
-        }
-        break;
-      }
-    }
-    kept.reverse();
-    text = tailNote + '\n' + kept.join('\n\n');
+  if (!out.length) {
+    text = hadOversizedTailRecord
+      ? '_Transcript contains a single record larger than 8 MB and cannot be previewed inline._'
+      : '_No messages found._';
   } else {
-    text = out.join('\n\n');
-    text = truncateFenceSafe(text, MAX_TOTAL_BYTES, '\n\n… (transcript truncated; use Copy path to read the rest)');
+    let totalBytes = 0;
+    for (let i = 0; i < out.length; i++) {
+      totalBytes += byteLen(out[i]) + (i > 0 ? 2 : 0);
+    }
+    if (!fileWasTrimmed && totalBytes <= MAX_TOTAL_BYTES) {
+      text = out.join('\n\n');
+    } else if (fileWasTrimmed && totalBytes + byteLen(tailNote) + 1 <= MAX_TOTAL_BYTES) {
+      text = tailNote + '\n' + out.join('\n\n');
+    } else {
+      const budget = MAX_TOTAL_BYTES - byteLen(omitNote) - 4;
+      const kept = [];
+      let used = 0;
+      for (let i = out.length - 1; i >= 0; i--) {
+        const piece = out[i];
+        const len = byteLen(piece) + (kept.length ? 2 : 0);
+        if (used + len <= budget) {
+          kept.push(piece);
+          used += len;
+        } else {
+          if (!kept.length) {
+            kept.push(truncateFenceSafe(piece, Math.max(1024, budget - 64), '\n\n… (truncated)'));
+          }
+          break;
+        }
+      }
+      kept.reverse();
+      text = omitNote + '\n' + kept.join('\n\n');
+    }
   }
   process.stdout.write(text);
 } catch (e) {

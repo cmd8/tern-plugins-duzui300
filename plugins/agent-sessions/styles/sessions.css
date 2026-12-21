@@ -5,16 +5,27 @@
 .sf-main[data-surface='plugin.agent-sessions.manager'] [data-role='as.split'] {
 	align-items: stretch;
 	gap: 16px;
+	min-height: 0;
 }
 
 .sf-main[data-surface='plugin.agent-sessions.manager'] [data-role='as.list-pane'] {
 	min-width: 0;
+	min-height: 0;
+	overflow-y: auto;
 }
 
 .sf-main[data-surface='plugin.agent-sessions.manager'] [data-role='as.detail-pane'] {
 	min-width: 0;
+	min-height: 0;
+	overflow-y: auto;
 	border-left: 1px solid var(--l1);
 	padding-left: 16px;
+}
+
+.sf-main[data-surface='plugin.agent-sessions.manager'] [data-role='as.detail-solo'] {
+	min-width: 0;
+	min-height: 0;
+	overflow-y: auto;
 }
 
 .sf-main[data-surface='plugin.agent-sessions.manager'] [data-role='as.group-head'] {
@@ -74,7 +85,6 @@
 	width: 7px;
 	height: 7px;
 	border-radius: 999px;
-	margin-top: 6px;
 	flex-shrink: 0;
 	background: var(--ok);
 	box-shadow: 0 0 0 2px color-mix(in srgb, var(--ok) 25%, transparent);

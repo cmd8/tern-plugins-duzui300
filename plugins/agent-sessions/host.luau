@@ -6,7 +6,7 @@ local PAGE_SIZE = 60
 local WIDE_COLS = 110
 local ACTIVE_MTIME_MS = 10 * 60 * 1000
 local RECENT_CACHE_MAX = 40
-local SAFE_ID = "^[%w%-_%.]+$"
+local SAFE_ID = "^[%w_][%w%-_%.]*$"
 
 local AGENT_ORDER = { claude = 1, antigravity = 2, omp = 3, pi = 4, carly = 5 }
 local AGENT_LABEL = {
@@ -47,6 +47,14 @@ local function normalize_path(p: string?): string
 		end
 	end
 	return s
+end
+
+local function path_key(p: string?): string
+	local norm = normalize_path(p)
+	if tern.runtime.os == "windows" then
+		return norm:lower()
+	end
+	return norm
 end
 
 local function cut_chars(t: string?, maxc: number): string
@@ -266,15 +274,30 @@ local function program_to_agent(program: string?, command: string?): string?
 	return nil
 end
 
+local function contains_id_token(hay: string, sid: string): boolean
+	if #sid < 6 then return false end
+	local start = 1
+	while true do
+		local i, j = hay:find(sid, start, true)
+		if not i or not j then return false end
+		local before_ok = (i == 1) or (hay:sub(i - 1, i - 1):match("[%w_%-]") == nil)
+		local after_ok = (j == #hay) or (hay:sub(j + 1, j + 1):match("[%w_%-]") == nil)
+		if before_ok and after_ok then
+			return true
+		end
+		start = i + 1
+	end
+end
+
 local function match_live_panes_by_id(rows: { any }, live_list: { any }): ({ [string]: any }, { [number]: boolean })
 	local map: { [string]: any } = {}
 	local claimed_pane: { [number]: boolean } = {}
 	for _, s in ipairs(rows) do
 		local sid = s.id or ""
-		if sid ~= "" then
+		if #sid >= 6 then
 			for _, live in ipairs(live_list) do
 				local hay = (live.command or "") .. " " .. (live.title or "")
-				if hay:find(sid, 1, true) then
+				if contains_id_token(hay, sid) then
 					map[key_of(s)] = live
 					claimed_pane[live.pane] = true
 					break
@@ -289,15 +312,15 @@ local function match_newest_session_per_agent_cwd(rows: { any }, live_list: { an
 	local claimed_bucket: { [string]: boolean } = {}
 	for _, s in ipairs(rows) do
 		local k = key_of(s)
-		if not map[k] and s.cwd and s.cwd ~= "" then
-			local norm_cwd = normalize_path(s.cwd)
-			local bucket = s.agent .. "|" .. norm_cwd:lower()
+		local scwd = path_key(s.cwd)
+		if not map[k] and scwd ~= "" then
+			local bucket = s.agent .. "|" .. scwd
 			if not claimed_bucket[bucket] then
 				for _, live in ipairs(live_list) do
 					if not claimed_pane[live.pane] then
 						local la = program_to_agent(live.program, live.command)
-						local lcwd = normalize_path(live.cwd)
-						if la == s.agent and lcwd ~= "" and lcwd:lower() == norm_cwd:lower() then
+						local lcwd = path_key(live.cwd)
+						if la == s.agent and lcwd ~= "" and lcwd == scwd then
 							map[k] = live
 							claimed_pane[live.pane] = true
 							claimed_bucket[bucket] = true
@@ -349,10 +372,10 @@ end
 local function matches_base(state: any, s: any): boolean
 	if state.hidden[key_of(s)] and not state.show_hidden then return false end
 	if state.this_folder and state.seed_cwd ~= "" then
-		if normalize_path(s.cwd):lower() ~= state.seed_cwd:lower() then return false end
+		if path_key(s.cwd) ~= path_key(state.seed_cwd) then return false end
 	end
 	if state.folder_filter and state.folder_filter ~= "" then
-		if normalize_path(s.cwd):lower() ~= normalize_path(state.folder_filter):lower() then return false end
+		if path_key(s.cwd) ~= path_key(state.folder_filter) then return false end
 	end
 	local t = tags_of(state, s)
 	if state.tag_filter and state.tag_filter ~= "" then
@@ -389,10 +412,11 @@ local function group_label(state: any, g: string): string
 	if state.group == "agent" then return AGENT_LABEL[g] or g end
 	if g == "(no folder)" or g == "(untagged)" then return g end
 	if g:find("[\\/]") then
+		local sep = tern.runtime.os == "windows" and "\\" or "/"
 		local parts = {}
 		for seg in g:gmatch("[^\\/]+") do parts[#parts + 1] = seg end
 		if #parts > 2 then
-			return "…\\" .. parts[#parts - 1] .. "\\" .. parts[#parts]
+			return "…" .. sep .. parts[#parts - 1] .. sep .. parts[#parts]
 		end
 	end
 	return cut_chars(g, 48)
@@ -742,6 +766,22 @@ local function maybe_migrate_tags_db(state: any, cx: BlockCx)
 	end)
 end
 
+local function collect_active_warnings(state: any, targets: { any }): { string }
+	local live_map = compute_live_map(state)
+	local now_ms = os.time() * 1000
+	local warnings = {}
+	for _, s in ipairs(targets) do
+		local k = key_of(s)
+		local name = short_title(label_of(state, s))
+		if live_map[k] then
+			warnings[#warnings + 1] = name .. " is currently open in pane #" .. tostring(live_map[k].pane)
+		elseif s.time and s.time > 0 and (now_ms - s.time) >= 0 and (now_ms - s.time) < ACTIVE_MTIME_MS then
+			warnings[#warnings + 1] = name .. " was modified in the last 10 minutes"
+		end
+	end
+	return warnings
+end
+
 local function open_delete_modal(state: any, targets: { any }, cx: BlockCx?)
 	local deletable = {}
 	local skipped = 0
@@ -763,21 +803,11 @@ local function open_delete_modal(state: any, targets: { any }, cx: BlockCx?)
 	end
 	targets = deletable
 	sync_kv_into_state(state)
-	local live_map = compute_live_map(state)
-	local now_ms = os.time() * 1000
-	local warnings = {}
-	for _, s in ipairs(targets) do
-		local k = key_of(s)
-		local name = short_title(label_of(state, s))
-		if live_map[k] then
-			warnings[#warnings + 1] = name .. " is currently open in pane #" .. tostring(live_map[k].pane)
-		elseif s.time and s.time > 0 and (now_ms - s.time) >= 0 and (now_ms - s.time) < ACTIVE_MTIME_MS then
-			warnings[#warnings + 1] = name .. " was modified in the last 10 minutes"
-		end
-	end
+	local warnings = collect_active_warnings(state, targets)
 	state.confirm_delete = {
 		targets = targets,
 		active_warnings = warnings,
+		has_active = #warnings > 0,
 		acknowledged_active = false,
 		deleting = false,
 	}
@@ -786,7 +816,25 @@ end
 local function execute_delete(state: any, cx: BlockCx)
 	local dlg = state.confirm_delete
 	if not dlg or dlg.deleting then return end
-	if #dlg.active_warnings > 0 and not dlg.acknowledged_active then return end
+	if dlg.has_active and not dlg.acknowledged_active then return end
+
+	sync_kv_into_state(state)
+	local live_map = compute_live_map(state)
+	local newly_live = false
+	for _, s in ipairs(dlg.targets) do
+		if live_map[key_of(s)] then
+			newly_live = true
+			break
+		end
+	end
+	if newly_live and not dlg.acknowledged_active then
+		dlg.active_warnings = collect_active_warnings(state, dlg.targets)
+		dlg.has_active = true
+		cx:toast("warning", "Active session detected", "Acknowledge the warning before deleting.")
+		cx:render()
+		return
+	end
+
 	dlg.deleting = true
 	cx:render()
 
@@ -803,7 +851,7 @@ local function execute_delete(state: any, cx: BlockCx)
 				local alive = not state.unmounted
 				local okj, parsed = pcall(tern.json.decode, r.stdout)
 				local top_errors = (okj and type(parsed) == "table" and type(parsed.errors) == "table") and parsed.errors or {}
-				if r.status ~= 0 or not okj or type(parsed) ~= "table" or (parsed.ok == false and #(parsed.results or {}) == 0) then
+				if not okj or type(parsed) ~= "table" or (parsed.ok == false and #(parsed.results or {}) == 0) then
 					if alive then
 						state.confirm_delete = nil
 						local err_detail = #top_errors > 0 and table.concat(top_errors, "; ") or (r.stderr ~= "" and r.stderr or "invalid response")
@@ -814,6 +862,7 @@ local function execute_delete(state: any, cx: BlockCx)
 				end
 
 				local removed: { [string]: boolean } = {}
+				local failed_keys: { [string]: boolean } = {}
 				local failed_msgs = {}
 				local warn_msgs = {}
 				for _, e in ipairs(top_errors) do
@@ -827,6 +876,7 @@ local function execute_delete(state: any, cx: BlockCx)
 							warn_msgs[#warn_msgs + 1] = tostring(w)
 						end
 					else
+						failed_keys[k] = true
 						failed_msgs[#failed_msgs + 1] = (item.id or k) .. ": " .. table.concat(item.errors or {}, "; ")
 					end
 				end
@@ -893,8 +943,14 @@ local function execute_delete(state: any, cx: BlockCx)
 				if not alive then return end
 
 				state.confirm_delete = nil
-				state.selecting = false
-				state.selected = {}
+				local failed_n = parsed.failed or 0
+				if failed_n > 0 and next(failed_keys) ~= nil then
+					state.selecting = true
+					state.selected = failed_keys
+				else
+					state.selecting = false
+					state.selected = {}
+				end
 				ensure_transcript(state, cx)
 
 				local deleted_n = parsed.deleted or 0
@@ -929,7 +985,6 @@ local function trigger_resume(state: any, cx: BlockCx, s: any, mode: string?)
 		title = label_of(state, s),
 		cwd = s.cwd or "",
 		path = s.path or "",
-		bypass = state.prefs.bypass_permissions == true,
 		mode = mode or "acp",
 	}))
 end
@@ -941,7 +996,6 @@ local function trigger_copy_cmd(state: any, cx: BlockCx, s: any, mode: string?)
 			id = s.id,
 			cwd = s.cwd or "",
 			path = s.path or "",
-			bypass = state.prefs.bypass_permissions == true,
 			mode = mode or "acp",
 		}))
 	elseif s.path and s.path ~= "" then
@@ -1286,7 +1340,7 @@ local function build_delete_overlay(state: any): Node?
 	local head_txt = n == 1 and "Delete session permanently?" or ("Delete " .. tostring(n) .. " sessions permanently?")
 
 	local body: { Node } = {}
-	if #dlg.active_warnings > 0 then
+	if dlg.has_active then
 		local warn_lines: { Node } = {
 			ui.text({ ui.span("Warning: active or recently modified session detected", "strong warning") }),
 		}
@@ -1326,7 +1380,7 @@ local function build_delete_overlay(state: any): Node?
 	end
 	body[#body + 1] = ui.node("col", { key = "targets", role = "as.del-targets", gap = "xs" }, target_rows)
 
-	local blocked = #dlg.active_warnings > 0 and not dlg.acknowledged_active
+	local blocked = dlg.has_active and not dlg.acknowledged_active
 	body[#body + 1] = ui.node("row", { key = "foot", gap = "sm", justify = "end" }, {
 		ui.button("Cancel", {
 			key = "cancel",
@@ -1573,6 +1627,10 @@ local block_def: BlockDef<any> = {
 			end
 		end
 
+		local saved_page = (saved and type(saved.page) == "number" and saved.page >= 0) and math.floor(saved.page) or 0
+		local saved_detail_key = (saved and type(saved.detail_key) == "string" and saved.detail_key ~= "") and saved.detail_key or nil
+		local saved_view_mode = (saved and saved.view_mode == "detail" and saved_detail_key ~= nil) and "detail" or "list"
+
 		local state: any = {
 			rows = {},
 			aliases_tags = {},
@@ -1590,10 +1648,10 @@ local block_def: BlockDef<any> = {
 			query_cursor = 0,
 			search_focused = false,
 			collapsed = (saved and type(saved.collapsed) == "table" and saved.collapsed) or {},
-			page = 0,
+			page = saved_page,
 			sel_key = saved and saved.sel_key or nil,
-			view_mode = "list",
-			detail_key = nil,
+			view_mode = saved_view_mode,
+			detail_key = saved_detail_key,
 			transcript = nil,
 			transcript_loading = false,
 			transcript_seq = 0,
@@ -1812,17 +1870,21 @@ local block_def: BlockDef<any> = {
 
 	key = function(state, k, cx)
 		if state.confirm_delete then
+			local dlg = state.confirm_delete
 			if k.name == "escape" then
-				if not state.confirm_delete.deleting then
+				if not dlg.deleting then
 					state.confirm_delete = nil
-					return true
 				end
-				return false
+			elseif k.name == "space" then
+				if dlg.has_active and not dlg.deleting then
+					dlg.acknowledged_active = not dlg.acknowledged_active
+				end
 			elseif k.name == "enter" then
-				execute_delete(state, cx)
-				return true
+				if not dlg.deleting and (not dlg.has_active or dlg.acknowledged_active) then
+					execute_delete(state, cx)
+				end
 			end
-			return false
+			return true
 		end
 
 		if state.search_focused then
@@ -1891,7 +1953,11 @@ local block_def: BlockDef<any> = {
 			return false
 		end
 
+		local wide = (cx.cols or 80) >= WIDE_COLS
+		local narrow_detail = not wide and state.view_mode == "detail"
+
 		if k.name == "/" and not k.ctrl and not k.meta and not k.alt then
+			if state.selecting then return false end
 			state.view_mode = "list"
 			state.search_focused = true
 			cx:frame({ { "focus", "dock.search-row.search" } })
@@ -1916,18 +1982,25 @@ local block_def: BlockDef<any> = {
 			start_scan(state, cx)
 			return true
 		elseif k.name == "up" or k.name == "k" then
+			if narrow_detail then return false end
 			return move_selection(state, cx, -1)
 		elseif k.name == "down" or k.name == "j" then
+			if narrow_detail then return false end
 			return move_selection(state, cx, 1)
 		elseif k.name == "enter" then
-			local s = find_session(state, state.sel_key)
-			if not s then
-				local items = filtered_items(state)
-				s = items[1]
+			local s
+			if narrow_detail then
+				s = find_session(state, state.detail_key)
+			else
+				s = find_session(state, state.sel_key)
+				if not s then
+					local items = filtered_items(state)
+					s = items[1]
+				end
 			end
 			if not s then return false end
 			state.sel_key = key_of(s)
-			if cx.cols < WIDE_COLS and state.view_mode == "list" then
+			if not wide and state.view_mode == "list" then
 				state.view_mode = "detail"
 				load_transcript(state, cx, s)
 				return true
@@ -1953,9 +2026,18 @@ local block_def: BlockDef<any> = {
 			end
 		end
 
-		if ev.ev == "focus" and ev.id and ev.id:sub(-7) == ".search" then
-			state.search_focused = true
-			cx:frame({ { "focus", ev.id } })
+		if ev.ev == "blur" and ev.id and ev.id:sub(-7) == ".search" then
+			state.search_focused = false
+			return
+		end
+
+		if ev.ev == "focus" then
+			if ev.id and ev.id:sub(-7) == ".search" then
+				state.search_focused = true
+				cx:frame({ { "focus", ev.id } })
+			else
+				state.search_focused = false
+			end
 			return
 		end
 
@@ -1986,7 +2068,12 @@ local block_def: BlockDef<any> = {
 			return
 		end
 
-		if ev.ev ~= "action" then return end
+		if ev.ev ~= "action" then
+			if ev.id and ev.id:sub(-7) ~= ".search" then
+				state.search_focused = false
+			end
+			return
+		end
 		local act = ev.act or ""
 		local val = type(ev.value) == "string" and ev.value or ""
 
@@ -2020,7 +2107,13 @@ local block_def: BlockDef<any> = {
 				end
 			end
 			return
-		elseif act == "clear" then
+		end
+
+		if ev.id and ev.id:sub(-7) ~= ".search" then
+			state.search_focused = false
+		end
+
+		if act == "clear" then
 			state.query = ""
 			state.query_cursor = 0
 			state.page = 0
@@ -2190,6 +2283,9 @@ local block_def: BlockDef<any> = {
 			query = state.query,
 			collapsed = state.collapsed,
 			sel_key = state.sel_key,
+			page = state.page,
+			view_mode = state.view_mode,
+			detail_key = state.detail_key,
 		}
 	end,
 
