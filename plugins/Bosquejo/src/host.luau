@@ -301,6 +301,8 @@ type Projection = {
 	row_count: number,
 }
 
+type ManualOrderMap = { [string]: { string } }
+
 local function trim(s: string?): string
 	return (s or ""):match("^%s*(.-)%s*$") or ""
 end
@@ -967,8 +969,8 @@ local function read_appearance_prefs(): (string, string)
 	return bg_style, drawer_style
 end
 
-local function read_manual_orders(): { [string]: { string } }
-	local out: { [string]: { string } } = {}
+local function read_manual_orders(): ManualOrderMap
+	local out: ManualOrderMap = {}
 	local ok, stored = pcall(tern.kv.get, KV_MANUAL_ORDER_KEY)
 	if not ok or type(stored) ~= "table" then
 		return out
@@ -2113,6 +2115,53 @@ local function remap_path_prefix(current: string?, old_prefix: string, new_prefi
 	return current
 end
 
+local function remap_manual_orders(
+	orders: ManualOrderMap,
+	root: string,
+	old_path: string,
+	new_path: string
+): (ManualOrderMap, boolean)
+	if old_path == "" or old_path == new_path then
+		return orders, false
+	end
+	local root_prefix = manual_order_key(root, "")
+	local prefix_len = #root_prefix
+	local out: ManualOrderMap = {}
+	local remapped_keys: { [string]: boolean } = {}
+	local changed = false
+
+	for k, list in pairs(orders) do
+		if k:sub(1, prefix_len) == root_prefix then
+			local drill = k:sub(prefix_len + 1)
+			local next_drill = remap_path_prefix(drill, old_path, new_path) or drill
+			local next_key = root_prefix .. next_drill
+			local key_changed = next_key ~= k
+			local next_list = table.create(#list) :: { string }
+			local list_changed = false
+			for i, p in ipairs(list) do
+				local next_p = remap_path_prefix(p, old_path, new_path) or p
+				if next_p ~= p then
+					list_changed = true
+				end
+				next_list[i] = next_p
+			end
+			if key_changed or list_changed then
+				changed = true
+			end
+			if key_changed then
+				remapped_keys[next_key] = true
+				out[next_key] = next_list
+			elseif not remapped_keys[next_key] then
+				out[next_key] = next_list
+			end
+		else
+			out[k] = list
+		end
+	end
+
+	return out, changed
+end
+
 local function execute_rename(state: any, cx: BlockCx, rel_path: string, new_name: string)
 	local clean_name = trim(new_name)
 	if rel_path == "" or clean_name == "" or clean_name == basename_of(rel_path) then
@@ -2147,6 +2196,12 @@ local function execute_rename(state: any, cx: BlockCx, rel_path: string, new_nam
 				state.selected_path = remap_path_prefix(state.selected_path, old_path, new_path)
 				if state.preview and (state.preview.path == old_path or state.preview.path:sub(1, #old_path + 1) == old_path .. "/") then
 					state.preview = nil
+				end
+				local remapped, orders_changed = remap_manual_orders(read_manual_orders(), root, old_path, new_path)
+				if orders_changed then
+					state.manual_orders = remapped
+					pcall(tern.kv.set, KV_MANUAL_ORDER_KEY, remapped)
+					state.sort_ver = (state.sort_ver or 0) + 1
 				end
 				trigger_scan(state, cx, true)
 			end
@@ -3685,11 +3740,10 @@ local function current_folder_card_paths(proj: Projection): ({ string }, boolean
 end
 
 local function save_manual_order(state: any, drill_path: string, paths: { string })
-	if not state.manual_orders then
-		state.manual_orders = {}
-	end
-	state.manual_orders[manual_order_key(state.root, drill_path)] = paths
-	pcall(tern.kv.set, KV_MANUAL_ORDER_KEY, state.manual_orders)
+	local latest = read_manual_orders()
+	latest[manual_order_key(state.root, drill_path)] = paths
+	state.manual_orders = latest
+	pcall(tern.kv.set, KV_MANUAL_ORDER_KEY, latest)
 	state.sort_ver = (state.sort_ver or 0) + 1
 end
 
@@ -4128,6 +4182,9 @@ local block_def: BlockDef<any> = {
 			if opt then
 				state.sort_by = opt.id
 				state.sort_dir = opt.default_dir
+				if opt.id == "manual" then
+					state.manual_orders = read_manual_orders()
+				end
 				state.sort_ver = (state.sort_ver or 0) + 1
 				cancel_pending_drawer(state)
 				ensure_selection_for_view(state, cx, nil, true)
