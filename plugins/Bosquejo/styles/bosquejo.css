@@ -220,7 +220,7 @@
 	contain-intrinsic-size: auto 115px;
 }
 
-.sf-main[data-surface='plugin.bosquejo.explorer'] .bq-grid.sf-drag > .bq-card {
+.sf-main[data-surface='plugin.bosquejo.explorer'] .bq-grid.bq-grid-manual.sf-drag > .bq-card {
 	cursor: grab;
 }
 

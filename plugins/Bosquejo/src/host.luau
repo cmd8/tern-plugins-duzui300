@@ -3504,11 +3504,19 @@ local function build_cards_pane(state: any, proj: Projection, in_split: boolean)
 			})
 		else
 			local grid_cards: { Node } = {}
+			local folder_card_count = 0
 			for i, card in ipairs(proj.browse_cards) do
 				grid_cards[i] = build_browse_card(state, state.snapshot, card)
+				if card.card_kind ~= "current" then
+					folder_card_count += 1
+				end
 			end
-			local grid_props: { [string]: any } = { key = "grid", class = "bq-grid", role = "bq.grid" }
-			if state.sort_by == "manual" and #grid_cards > 1 then
+			local grid_props: { [string]: any } = {
+				key = "grid",
+				class = state.sort_by == "manual" and "bq-grid bq-grid-manual" or "bq-grid",
+				role = "bq.grid",
+			}
+			if folder_card_count > 1 then
 				grid_props.drag = "reorder-cards"
 			end
 			kids[#kids + 1] = ui.el("div", grid_props, grid_cards)
@@ -4042,7 +4050,6 @@ local function save_manual_order(state: any, drill_path: string, paths: { string
 end
 
 local function handle_reorder_cards(state: any, ev: UiEvent, cx: BlockCx)
-	if state.sort_by ~= "manual" then return end
 	local dragged_key = extract_dragged_card_key(ev)
 	local raw_target = tonumber(ev.value)
 	if not dragged_key or dragged_key == "" or dragged_key:sub(1, 12) == "__current__:" or raw_target == nil then
@@ -4068,8 +4075,18 @@ local function handle_reorder_cards(state: any, ev: UiEvent, cx: BlockCx)
 
 	local moved = table.remove(folder_paths, src_idx)
 	table.insert(folder_paths, target_idx, moved)
+
+	local switched_to_manual = state.sort_by ~= "manual"
+	if switched_to_manual then
+		state.sort_by = "manual"
+		state.sort_dir = SORT_OPTION_BY_ID["manual"].default_dir
+	end
+
 	save_manual_order(state, proj.resolved_drill_path, folder_paths)
 	ensure_selection_for_view(state, cx, nil, true)
+	if switched_to_manual then
+		cx:toast("info", "Bosquejo", "Switched to Manual order")
+	end
 end
 
 local function move_manual_card(state: any, cx: BlockCx, card_key: string, delta: number)
