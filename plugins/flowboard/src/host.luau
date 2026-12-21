@@ -67,6 +67,21 @@ type Doc = {
 	final_newline: boolean,
 }
 
+type InspectorModal = {
+	kind: "inspector",
+	card_id: number,
+	subtask_draft: string,
+	subtask_cursor: number,
+	subtask_undo: { { text: string, cursor: number } },
+}
+
+type ModalState =
+	| { kind: "none" }
+	| InspectorModal
+	| { kind: "diff" }
+	| { kind: "confirm_delete_lane", lane_id: number }
+	| { kind: "shortcuts" }
+
 type State = {
 	pane: number,
 	path: string,
@@ -80,7 +95,6 @@ type State = {
 	clean_text: string,
 	conflict: boolean,
 	conflict_disk_text: string?,
-	show_diff: boolean,
 	cols: number,
 	filter: string,
 	filter_cursor: number,
@@ -91,8 +105,7 @@ type State = {
 	editing: Editing?,
 	focus: string?,
 	selected: { lane: number, card: number }?,
-	inspecting: number?,
-	pending_delete_lane: number?,
+	modal: ModalState,
 	undo: { string },
 	redo: { string },
 	error: string?,
@@ -164,6 +177,29 @@ local function dirname(path: string): string
 		return dir .. sep
 	end
 	return dir
+end
+
+local function clean_display_path(path: string): string
+	if path:sub(1, 8):upper() == "\\\\?\\UNC\\" then
+		return "\\\\" .. path:sub(9)
+	end
+	if path:sub(1, 4) == "\\\\?\\" then
+		return path:sub(5)
+	end
+	if path:sub(1, 8):upper() == "//?/UNC/" then
+		return "//" .. path:sub(9)
+	end
+	if path:sub(1, 4) == "//?/" then
+		return path:sub(5)
+	end
+	return path
+end
+
+local function undo_hint(): string
+	if tern.runtime and tern.runtime.os == "macos" then
+		return "Cmd+Z"
+	end
+	return "Ctrl+Z"
 end
 
 local function url_encode(text: string): string
@@ -360,18 +396,71 @@ local function parse_task_line(line: string): (string?, boolean?, string?)
 	return bullet, check ~= " ", after
 end
 
+local DAYS_IN_MONTH = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 }
+local SHORT_MONTHS = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" }
+
 local function valid_iso_date(date_str: string): boolean
 	local y, m, d = date_str:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)$")
 	if not y then
 		return false
 	end
+	local year = tonumber(y) or 0
 	local month = tonumber(m) or 0
 	local day = tonumber(d) or 0
-	return month >= 1 and month <= 12 and day >= 1 and day <= 31
+	if month < 1 or month > 12 or day < 1 then
+		return false
+	end
+	local max_day = DAYS_IN_MONTH[month]
+	if month == 2 and ((year % 4 == 0 and year % 100 ~= 0) or (year % 400 == 0)) then
+		max_day = 29
+	end
+	return day <= max_day
+end
+
+local function format_due_label(due: string, tone: string?): string
+	local y_s, m_s, d_s = due:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)$")
+	local year = tonumber(y_s)
+	local month = tonumber(m_s)
+	local day = tonumber(d_s)
+	if not (year and month and day and month >= 1 and month <= 12) then
+		return due
+	end
+	local today = today_iso()
+	local today_y: number?, today_m: number?, today_d: number? = nil, nil, nil
+	if today then
+		local ty_s, tm_s, td_s = today:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)$")
+		today_y = tonumber(ty_s)
+		today_m = tonumber(tm_s)
+		today_d = tonumber(td_s)
+	end
+	local short_date = SHORT_MONTHS[month] .. " " .. tostring(day)
+	if today_y ~= nil and year ~= today_y then
+		short_date = short_date .. ", " .. tostring(year)
+	end
+	local day_diff: number? = nil
+	if today_y and today_m and today_d then
+		local ok_due, t_due = pcall(os.time, { year = year, month = month, day = day, hour = 12 })
+		local ok_today, t_today = pcall(os.time, { year = today_y, month = today_m, day = today_d, hour = 12 })
+		if ok_due and ok_today and type(t_due) == "number" and type(t_today) == "number" then
+			day_diff = math.floor((t_due - t_today) / 86400 + 0.5)
+		end
+	end
+	if day_diff == 0 then
+		return "Today"
+	elseif day_diff == 1 then
+		return "Tomorrow"
+	elseif day_diff == -1 then
+		return "Yesterday"
+	end
+	if tone == "error" then
+		return "Overdue · " .. short_date
+	end
+	return short_date
 end
 
 local function strip_inline_code_and_urls(text: string): string
-	local cleaned = text:gsub("`[^`]*`", " ")
+	local cleaned = text:gsub("``.-``", " ")
+	cleaned = cleaned:gsub("`[^`]*`", " ")
 	cleaned = cleaned:gsub("%[([^%]]+)%]%([^%)]+%)", "%1")
 	cleaned = cleaned:gsub("https?://%S+", " ")
 	return cleaned
@@ -435,7 +524,13 @@ local function strip_meta_from_display(text: string): string
 	local len = #text
 	local function clean_plain(seg: string, at_start: boolean): string
 		local s = (if at_start then "\1 " else "") .. seg
-		s = s:gsub("([%s%(%[])#[A-Za-z][A-Za-z0-9_%-]*", "%1")
+		-- Mark parens/brackets that hosted a stripped tag so we collapse only newly emptied pairs, not literal calls like init().
+		s = s:gsub("([%s%(%[])#[A-Za-z][A-Za-z0-9_%-]*", function(prefix: string)
+			if prefix == "(" or prefix == "[" then
+				return prefix .. "\2"
+			end
+			return prefix
+		end)
 		s = s:gsub("(%s)([Dd][Uu][Ee]:(%d%d%d%d%-%d%d%-%d%d)[%w%-]*)", function(ws: string, full: string, date_str: string)
 			if #full == 14 and valid_iso_date(date_str) then
 				return ""
@@ -448,9 +543,13 @@ local function strip_meta_from_display(text: string): string
 			end
 			return ws .. full
 		end)
+		s = s:gsub("%(\2%s*%)", "")
+		s = s:gsub("%[\2%s*%]", "")
+		s = s:gsub("\2", "")
 		return if at_start then (s:gsub("^\1%s?", "")) else s
 	end
 	while pos <= len do
+		local c2_s, c2_e = text:find("``.-``", pos)
 		local c_s, c_e = text:find("`[^`]*`", pos)
 		local l_s, l_e = text:find("%[[^%]]+%]%([^%)]+%)", pos)
 		local u_s, u_e = text:find("https?://%S+", pos)
@@ -461,6 +560,7 @@ local function strip_meta_from_display(text: string): string
 				best_s, best_e = s, e
 			end
 		end
+		consider(c2_s, c2_e)
 		consider(c_s, c_e)
 		consider(l_s, l_e)
 		consider(u_s, u_e)
@@ -477,6 +577,64 @@ local function strip_meta_from_display(text: string): string
 	end
 	local display = trim(table.concat(parts, ""):gsub("%s+", " "))
 	return if display == "" then text else display
+end
+
+local function parse_inline_spans(text: string): { Span }
+	if text == "" then
+		return { ui.span("(empty)", "muted") }
+	end
+	local spans: { Span } = {}
+	local pos = 1
+	local len = #text
+	while pos <= len do
+		local c2_s, c2_e, c2_body = text:find("``(.-)``", pos)
+		local c1_s, c1_e, c1_body = text:find("`([^`]+)`", pos)
+		local b_s, b_e, b_body = text:find("%*%*([^%*]+)%*%*", pos)
+		local l_s, l_e, l_label, l_url = text:find("%[([^%]]+)%]%((https?://[^%s%)]+)%)", pos)
+
+		local kind: string? = nil
+		local best_s: number? = nil
+		local best_e: number? = nil
+		local function consider(k: string, s: number?, e: number?)
+			if s and e and (best_s == nil or s < best_s) then
+				kind, best_s, best_e = k, s, e
+			end
+		end
+		if c2_s and c2_e and c2_body and c2_body ~= "" then
+			consider("code2", c2_s, c2_e)
+		end
+		if c1_s and c1_e and c1_body and c1_body ~= "" then
+			consider("code1", c1_s, c1_e)
+		end
+		if b_s and b_e and b_body and b_body ~= "" then
+			consider("bold", b_s, b_e)
+		end
+		if l_s and l_e and l_label and l_url then
+			consider("link", l_s, l_e)
+		end
+
+		if not (kind and best_s and best_e) then
+			table.insert(spans, ui.span(text:sub(pos)))
+			break
+		end
+		if best_s > pos then
+			table.insert(spans, ui.span(text:sub(pos, best_s - 1)))
+		end
+		if kind == "code2" and c2_body then
+			table.insert(spans, ui.span(trim(c2_body), "code"))
+		elseif kind == "code1" and c1_body then
+			table.insert(spans, ui.span(c1_body, "code"))
+		elseif kind == "bold" and b_body then
+			table.insert(spans, ui.span(b_body, "strong"))
+		elseif kind == "link" and l_label and l_url then
+			table.insert(spans, ui.link(l_label, l_url))
+		end
+		pos = best_e + 1
+	end
+	if #spans == 0 then
+		return { ui.span(text) }
+	end
+	return spans
 end
 
 local function analyze_card(text: string, done: boolean, body: { string }): CardMeta
@@ -979,11 +1137,62 @@ local function publish_summary(state: State)
 	})
 end
 
+local function inspected_card_id(state: State): number?
+	local modal = state.modal
+	if modal.kind == "inspector" then
+		return modal.card_id
+	end
+	return nil
+end
+
+local function close_modal(state: State, cx: BlockCx?)
+	state.modal = { kind = "none" }
+	if state.focus == "subtask" then
+		state.focus = nil
+		if cx then
+			cx:frame({ { "focus", tern.json.null } })
+		end
+	end
+end
+
+local function open_inspector(state: State, card_id: number)
+	local modal = state.modal
+	if modal.kind == "inspector" and modal.card_id == card_id then
+		return
+	end
+	state.modal = {
+		kind = "inspector",
+		card_id = card_id,
+		subtask_draft = "",
+		subtask_cursor = 0,
+		subtask_undo = {},
+	}
+end
+
+local function reconcile_modal(state: State, cx: BlockCx?)
+	local modal = state.modal
+	if modal.kind == "inspector" then
+		if not find_card_by_id(state, modal.card_id) then
+			close_modal(state, cx)
+		end
+	elseif modal.kind == "confirm_delete_lane" then
+		if not find_lane_by_id(state, modal.lane_id) then
+			close_modal(state, cx)
+		end
+	elseif modal.kind == "diff" then
+		if not state.conflict then
+			close_modal(state, cx)
+		end
+	end
+end
+
 local function clear_conflict(state: State, cx: BlockCx?)
 	local was = state.conflict
 	state.conflict = false
 	state.conflict_disk_text = nil
-	state.show_diff = false
+	if state.modal.kind == "diff" then
+		close_modal(state, cx)
+	end
 	if was and cx then
 		pcall(function()
 			cx:status(nil)
@@ -1027,12 +1236,7 @@ local function apply_doc(state: State, doc: Doc, text: string, preserve_ids: boo
 			local l, c = find_card_by_id(state, prev_sel_id)
 			state.selected = if l and c then { lane = l, card = c } else nil
 		end
-		if state.inspecting then
-			local l = find_card_by_id(state, state.inspecting)
-			if not l then
-				state.inspecting = nil
-			end
-		end
+		reconcile_modal(state, nil)
 	end
 end
 
@@ -1205,15 +1409,35 @@ local function card_matches(state: State, card: Card): boolean
 	if query == "" then
 		return true
 	end
-	if card.text:lower():find(query, 1, true) ~= nil then
-		return true
-	end
-	for _, body_line in ipairs(card.body) do
-		if body_line:lower():find(query, 1, true) ~= nil then
-			return true
+	for token in query:gmatch("%S+") do
+		if token:sub(1, 1) == "#" and #token > 1 then
+			local target_tag = token:sub(2)
+			local matched_tag = false
+			for _, tag in ipairs(card.meta.tags) do
+				if tag:lower() == target_tag then
+					matched_tag = true
+					break
+				end
+			end
+			if not matched_tag then
+				return false
+			end
+		else
+			local matched_text = card.text:lower():find(token, 1, true) ~= nil
+			if not matched_text then
+				for _, body_line in ipairs(card.body) do
+					if body_line:lower():find(token, 1, true) ~= nil then
+						matched_text = true
+						break
+					end
+				end
+			end
+			if not matched_text then
+				return false
+			end
 		end
 	end
-	return false
+	return true
 end
 
 local function visible_cards(state: State, lane: Lane): { number }
@@ -1237,6 +1461,9 @@ local function lane_is_visible(state: State, lane_index: number, lane: Lane): bo
 end
 
 local function estimated(lane: Lane, state: State): number
+	if state.folded[tostring(lane.id)] == true then
+		return 4.5
+	end
 	local height = 4.5 + 2.75 + 1
 	for _, card in ipairs(lane.cards) do
 		if card_matches(state, card) then
@@ -1365,19 +1592,16 @@ local function restore_text(state: State, text: string)
 	state.newline = doc.newline
 	state.final_newline = doc.final_newline
 	state.editing = nil
-	state.pending_delete_lane = nil
+	if state.modal.kind == "confirm_delete_lane" then
+		state.modal = { kind = "none" }
+	end
 	if prev_sel_id then
 		local l, c = find_card_by_id(state, prev_sel_id)
 		state.selected = if l and c then { lane = l, card = c } else nil
 	else
 		state.selected = nil
 	end
-	if state.inspecting then
-		local l = find_card_by_id(state, state.inspecting)
-		if not l then
-			state.inspecting = nil
-		end
-	end
+	reconcile_modal(state, nil)
 end
 
 local function undo(state: State, cx: BlockCx?)
@@ -1606,6 +1830,83 @@ local function toggle_subtask(state: State, card_id: number, line_index: number,
 	write_board(state, cx)
 end
 
+local function add_subtask_from_draft(state: State, cx: BlockCx?): boolean
+	local modal = state.modal
+	if modal.kind ~= "inspector" then
+		return false
+	end
+	local clean = trim(modal.subtask_draft)
+	if clean == "" then
+		return false
+	end
+	local _, _, _, card = find_card_by_id(state, modal.card_id)
+	if card == nil then
+		return false
+	end
+	local prefix = "  - [ ] "
+	local insert_at = #card.body + 1
+	if #card.meta.subtasks > 0 then
+		local last_sub = card.meta.subtasks[#card.meta.subtasks]
+		insert_at = last_sub.line_index + 1
+		local existing_line = card.body[last_sub.line_index]
+		if existing_line then
+			local indent, bullet = existing_line:match("^(%s+)([%-%*%+])%s+%[[ xX]%]")
+			if indent and bullet then
+				prefix = indent .. bullet .. " [ ] "
+			end
+		end
+	end
+	remember(state)
+	table.insert(card.body, insert_at, prefix .. clean)
+	refresh_card_meta(card)
+	modal.subtask_draft = ""
+	modal.subtask_cursor = 0
+	modal.subtask_undo = {}
+	write_board(state, cx)
+	return true
+end
+
+local function delete_card_at(state: State, li: number, ci: number, cx: BlockCx)
+	local lane = state.lanes[li]
+	local card = lane and lane.cards[ci]
+	if not (lane and card) then
+		return
+	end
+	local deleted_id = card.id
+	local vis_before = visible_cards(state, lane)
+	local vis_pos: number? = nil
+	for idx, c_idx in ipairs(vis_before) do
+		if c_idx == ci then
+			vis_pos = idx
+			break
+		end
+	end
+	remember(state)
+	remove_card(lane, ci)
+	if vis_pos then
+		local vis_after = visible_cards(state, lane)
+		if #vis_after > 0 then
+			local next_pos = math.min(vis_pos, #vis_after)
+			state.selected = { lane = li, card = vis_after[next_pos] }
+		else
+			state.selected = nil
+		end
+	elseif state.selected and state.selected.lane == li then
+		if state.selected.card == ci then
+			local vis_after = visible_cards(state, lane)
+			state.selected = if #vis_after > 0 then { lane = li, card = vis_after[1] } else nil
+		elseif state.selected.card > ci then
+			state.selected.card -= 1
+		end
+	end
+	if inspected_card_id(state) == deleted_id then
+		close_modal(state, cx)
+	end
+	clear_editing(state, cx)
+	write_board(state, cx)
+	cx:toast("info", "Card deleted", "Press " .. undo_hint() .. " to undo")
+end
+
 local function start_card_edit(state: State, cx: BlockCx, lane_index: number, card_index: number?, at: number?)
 	local initial_lane = state.lanes[lane_index]
 	local target_lane_id = initial_lane and initial_lane.id
@@ -1821,7 +2122,6 @@ local function insert_lane(state: State, cx: BlockCx, after: number?)
 	}
 	table.insert(state.lanes, at, lane)
 	state.selected = nil
-	state.pending_delete_lane = nil
 	start_lane_edit(state, cx, at, true, base_text)
 end
 
@@ -1893,7 +2193,7 @@ local function card_meta_row(card: Card): Node?
 		pills[#pills + 1] = ui.el("span", {
 			key = "due",
 			class = "fb-pill fb-due" .. tone_cls,
-			text = meta.due,
+			text = format_due_label(meta.due, meta.due_tone),
 			title = "Due " .. meta.due,
 			actions = { click = "inspect_card=" .. card.id },
 		})
@@ -1902,7 +2202,7 @@ local function card_meta_row(card: Card): Node?
 		pills[#pills + 1] = ui.el("span", {
 			key = "note",
 			class = "fb-pill fb-note",
-			text = "note",
+			text = "Notes",
 			title = "Inspect notes",
 			actions = { click = "inspect_card=" .. card.id },
 		})
@@ -1925,13 +2225,15 @@ end
 local function card_row(state: State, lane_index: number, card_index: number, card: Card): Node
 	local selected = state.selected
 	local is_selected = selected ~= nil and selected.lane == lane_index and selected.card == card_index
-	local is_inspected = state.inspecting == card.id
+	local is_inspected = inspected_card_id(state) == card.id
 	local id = card.id
+	local display = if card.meta.display ~= "" then card.meta.display else "(empty)"
 	local text_children: { Node } = {
 		ui.el("div", {
 			key = "title",
 			class = "fb-card-title",
-			text = if card.meta.display ~= "" then card.meta.display else "(empty)",
+		}, {
+			ui.text(parse_inline_spans(card.meta.display)),
 		}),
 	}
 	local meta_row = card_meta_row(card)
@@ -1954,6 +2256,7 @@ local function card_row(state: State, lane_index: number, card_index: number, ca
 			type = "checkbox",
 			name = "toggle:" .. id,
 			checked = card.done,
+			aria = (if card.done then "Mark incomplete: " else "Mark complete: ") .. display,
 		}),
 		ui.el("div", {
 			key = "body",
@@ -1963,36 +2266,55 @@ local function card_row(state: State, lane_index: number, card_index: number, ca
 				dblclick = "edit_card:" .. id,
 			},
 		}, text_children),
+		ui.el("div", { key = "inspect-wrap", class = "fb-card-inspect" }, {
+			with(ui.button("", {
+				key = "inspect",
+				icon = "eye",
+				size = "sm",
+				variant = "quiet",
+				title = "Inspect card (i)",
+				aria = "Inspect " .. display,
+			}), { actions = { click = "inspect_card=" .. id } }),
+		}),
 	})
 end
 
 local function lane_menu(state: State, lane_index: number): { any }
 	local lane = state.lanes[lane_index]
 	local named_done = lane.title:lower() == "done"
-	local delete_label = if state.pending_delete_lane == lane.id then "Confirm delete lane" else "Delete lane"
+	local is_folded = state.folded[tostring(lane.id)] == true
 	return {
 		{ id = "lane_new_card:" .. lane.id, label = "New card", icon = "plus" },
 		{ id = "rename_lane:" .. lane.id, label = "Rename lane…", icon = "pencil" },
+		{
+			id = "fold:" .. lane.id,
+			label = if is_folded then "Expand lane" else "Fold lane",
+			icon = if is_folded then "chev-r" else "chev",
+		},
 		{ id = "new_lane_after:" .. lane.id, label = "New lane", icon = "plus" },
 		"-",
 		{ id = "move_lane_left:" .. lane.id, label = "Move lane left", disabled = lane_index <= 1 },
 		{ id = "move_lane_right:" .. lane.id, label = "Move lane right", disabled = lane_index >= #state.lanes },
 		{ id = "done_lane:" .. lane.id, label = "Done lane", checked = lane.done, disabled = named_done },
 		"-",
-		{ id = "delete_lane:" .. lane.id, label = delete_label, icon = "trash", danger = true },
+		{ id = "delete_lane:" .. lane.id, label = "Delete lane…", icon = "trash", danger = true },
 	}
 end
 
 local function board_menu(state: State): { any }
+	local is_mac = tern.runtime ~= nil and tern.runtime.os == "macos"
+	local undo_keys = if is_mac then { "cmd", "z" } else { "ctrl", "z" }
+	local redo_keys = if is_mac then { "cmd", "shift", "z" } else { "ctrl", "y" }
 	local items: { any } = {
 		{ id = "new_card_below", label = "New card below", icon = "plus", keys = { "o" } },
 		{ id = "new_lane", label = "New lane", icon = "plus" },
 		"-",
-		{ id = "undo", label = "Undo board change", icon = "undo", keys = { "ctrl", "z" }, disabled = #state.undo == 0 },
-		{ id = "redo", label = "Redo board change", icon = "redo", keys = { "ctrl", "y" }, disabled = #state.redo == 0 },
+		{ id = "undo", label = "Undo board change", icon = "undo", keys = undo_keys, disabled = #state.undo == 0 },
+		{ id = "redo", label = "Redo board change", icon = "redo", keys = redo_keys, disabled = #state.redo == 0 },
 		"-",
 		{ id = "hide_done", label = "Hide done cards", keys = { "shift", "x" }, checked = state.hide_done },
 		{ id = "switch_view", label = "Switch board/list view", keys = { "v" } },
+		{ id = "show_shortcuts", label = "Keyboard shortcuts", keys = { "?" } },
 		"-",
 		{ id = "refresh", label = "Reload from disk", icon = "repeat" },
 	}
@@ -2015,15 +2337,16 @@ local function lane_view(state: State, lane_index: number, lane: Lane): Node?
 	end
 
 	local editing_lane = state.editing ~= nil and state.editing.kind == "lane" and state.editing.lane == lane_index
+	local is_folded = state.folded[tostring(lane.id)] == true
 	local head: { Node } = {}
-	if state.view == "list" then
-		local is_folded = state.folded[tostring(lane.id)] == true
+	if state.view == "list" or is_folded then
 		head[#head + 1] = with(ui.button("", {
 			key = "fold",
 			icon = if is_folded then "chev-r" else "chev",
 			size = "sm",
 			variant = "quiet",
 			title = if is_folded then "Expand lane" else "Fold lane",
+			aria = if is_folded then ("Expand " .. lane.title) else ("Fold " .. lane.title),
 		}), { actions = { click = "fold:" .. lane.id } })
 	end
 	if editing_lane and state.editing then
@@ -2037,12 +2360,20 @@ local function lane_view(state: State, lane_index: number, lane: Lane): Node?
 			}),
 		})
 	else
-		head[#head + 1] = ui.el("div", { key = "title", class = "fb-lane-title" }, {
+		head[#head + 1] = ui.el("div", {
+			key = "title",
+			class = "fb-lane-title",
+			actions = { dblclick = "rename_lane:" .. lane.id },
+		}, {
 			ui.text({ ui.span(lane.title, "strong") }),
 		})
 	end
+	local shown_count = #visible_cards(state, lane)
+	local count_label = if (trim(state.filter) ~= "" or state.hide_done) and shown_count ~= #lane.cards
+		then tostring(shown_count) .. "/" .. tostring(#lane.cards)
+		else tostring(#lane.cards)
 	head[#head + 1] = ui.el("span", { key = "count", class = "fb-lane-count" }, {
-		ui.text({ ui.span(tostring(#lane.cards), "muted") }),
+		ui.text({ ui.span(count_label, "muted") }),
 	})
 	head[#head + 1] = ui.node("row", { key = "spacer", grow = 1 })
 	head[#head + 1] = with(ui.button("", {
@@ -2054,7 +2385,7 @@ local function lane_view(state: State, lane_index: number, lane: Lane): Node?
 	}), { actions = { click = "new_card_top:" .. lane.id } })
 	head[#head + 1] = ui.node("menu", {
 		key = "lane-menu",
-		text = "•••",
+		icon = "more",
 		size = "sm",
 		title = "Lane menu",
 		trigger = "quiet",
@@ -2108,23 +2439,27 @@ local function lane_view(state: State, lane_index: number, lane: Lane): Node?
 		ui.el("div", {
 			key = "cards",
 			class = "fb-card-list",
-			drag = "reorder_card",
+			drag = if editing_card then nil else "reorder_card",
 			drop = "drop_card",
 		}, cards_nodes),
+	}
+	if #cards_nodes == 0 then
+		body[#body + 1] = ui.el("div", { key = "empty", class = "fb-lane-empty", text = "No cards" })
+	end
+	body[#body + 1] = ui.el("div", { key = "add-wrap", class = "fb-lane-add-card" }, {
 		with(ui.button("Add card", {
 			key = "add-card",
 			icon = "plus",
 			size = "sm",
 			variant = "quiet",
 		}), { actions = { click = "add_card:" .. lane.id } }),
-	}
+	})
 
-	local folded = state.view == "list" and state.folded[tostring(lane.id)] == true
 	return ui.el("div", {
 		key = "lane-" .. lane.id,
 		motionKey = "lane-" .. lane.id,
 		drop = "drop_card",
-		class = "fb-lane" .. (if folded then " fb-folded" else ""),
+		class = "fb-lane" .. (if is_folded then " fb-folded" else ""),
 		role = "flowboard.lane",
 	}, {
 		ui.el("div", { key = "head", class = "fb-lane-head" }, head),
@@ -2163,10 +2498,11 @@ local FILTER_NODE_ID = "main.root.toolbar.filter-wrap.filter"
 
 local function toolbar(state: State): Node
 	local open, done, overdue = counts(state.lanes)
+	local display_path = clean_display_path(state.path)
 	local title = ui.el("div", { key = "title", class = "fb-title" }, {
-		ui.text({ ui.span(basename(state.path), "strong") }),
+		ui.text({ ui.span(basename(display_path), "strong") }),
 		ui.el("span", { key = "dir", class = "fb-path" }, {
-			ui.text({ ui.span(dirname(state.path), "muted") }),
+			ui.text({ ui.span(dirname(display_path), "muted") }),
 		}),
 	})
 	local count_spans: { Span } = {
@@ -2195,6 +2531,7 @@ local function toolbar(state: State): Node
 		icon = if state.hide_done then "eye-off" else "eye",
 		on = state.hide_done,
 		title = "Hide done cards  Shift+X",
+		aria = if state.hide_done then "Show done cards" else "Hide done cards",
 	}), { actions = { click = "hide_done" } })
 	local tabs = ui.node("tabs", {
 		key = "view",
@@ -2205,6 +2542,13 @@ local function toolbar(state: State): Node
 			{ id = "list", label = "List" },
 		},
 	})
+	local help_btn = with(ui.button("?", {
+		key = "help",
+		size = "sm",
+		variant = "quiet",
+		title = "Keyboard shortcuts (?)",
+		aria = "Keyboard shortcuts",
+	}), { actions = { click = "show_shortcuts" } })
 	local menu = ui.node("menu", {
 		key = "board-menu",
 		icon = "more",
@@ -2220,15 +2564,13 @@ local function toolbar(state: State): Node
 		filter,
 		hide,
 		tabs,
+		help_btn,
 		menu,
 	})
 end
 
-local function inspector_overlay(state: State): Node?
-	if state.inspecting == nil then
-		return nil
-	end
-	local lane_index, card_index, lane, card = find_card_by_id(state, state.inspecting)
+local function inspector_overlay(state: State, modal: InspectorModal): Node?
+	local lane_index, card_index, lane, card = find_card_by_id(state, modal.card_id)
 	if not (lane_index and card_index and lane and card) then
 		return nil
 	end
@@ -2256,7 +2598,9 @@ local function inspector_overlay(state: State): Node?
 		ui.badge(lane.title, if lane.done then "success" else "accent"),
 	}
 	if meta.due then
-		status_nodes[#status_nodes + 1] = ui.badge("Due " .. meta.due, meta.due_tone or "muted")
+		status_nodes[#status_nodes + 1] = with(ui.badge(format_due_label(meta.due, meta.due_tone), meta.due_tone or "muted"), {
+			title = "Due " .. meta.due,
+		})
 	end
 	children[#children + 1] = ui.node("row", { key = "status-row", gap = "sm", wrap = true }, status_nodes)
 
@@ -2273,6 +2617,7 @@ local function inspector_overlay(state: State): Node?
 	end
 
 	if #state.lanes > 1 then
+		children[#children + 1] = ui.rule("")
 		local move_buttons: { Node } = {}
 		for idx, candidate in ipairs(state.lanes) do
 			local current = idx == lane_index
@@ -2291,44 +2636,66 @@ local function inspector_overlay(state: State): Node?
 		})
 	end
 
+	children[#children + 1] = ui.rule("")
+	local sub_head_spans: { Span } = { ui.span("Subtasks", "strong") }
 	if meta.sub_total > 0 then
-		local sub_rows: { Node } = {
-			ui.text({
-				ui.span("Subtasks ", "strong"),
-				ui.span(tostring(meta.sub_done) .. "/" .. tostring(meta.sub_total), "muted"),
-			}),
-		}
-		for i, sub in ipairs(meta.subtasks) do
-			sub_rows[#sub_rows + 1] = ui.el("div", {
-				key = "sub-" .. i,
-				class = "fb-insp-sub" .. (if sub.done then " fb-done" else ""),
-			}, {
-				ui.el("input", {
-					key = "cb",
-					type = "checkbox",
-					name = "subtask:" .. card.id .. ":" .. sub.line_index,
-					checked = sub.done,
-				}),
-				ui.el("span", {
-					key = "lbl",
-					class = "fb-insp-sub-text",
-					text = if sub.text ~= "" then sub.text else "(empty subtask)",
-				}),
-			})
-		end
-		children[#children + 1] = ui.el("div", { key = "subtasks", class = "fb-insp-section" }, sub_rows)
+		table.insert(sub_head_spans, ui.span(" " .. tostring(meta.sub_done) .. "/" .. tostring(meta.sub_total), "muted"))
 	end
+	local sub_rows: { Node } = {
+		ui.text(sub_head_spans),
+	}
+	if meta.sub_total > 0 then
+		sub_rows[#sub_rows + 1] = ui.progress(meta.sub_done / meta.sub_total, {
+			ui.span(tostring(meta.sub_done) .. " of " .. tostring(meta.sub_total) .. " done", "muted"),
+		})
+	end
+	for i, sub in ipairs(meta.subtasks) do
+		local sub_label = if sub.text ~= "" then sub.text else "(empty subtask)"
+		sub_rows[#sub_rows + 1] = ui.el("div", {
+			key = "sub-" .. i,
+			class = "fb-insp-sub" .. (if sub.done then " fb-done" else ""),
+		}, {
+			ui.el("input", {
+				key = "cb",
+				type = "checkbox",
+				name = "subtask:" .. card.id .. ":" .. sub.line_index,
+				checked = sub.done,
+				aria = (if sub.done then "Mark subtask incomplete: " else "Mark subtask complete: ") .. sub_label,
+			}),
+			ui.el("div", {
+				key = "lbl",
+				class = "fb-insp-sub-text",
+			}, {
+				ui.text(parse_inline_spans(sub_label)),
+			}),
+		})
+	end
+	sub_rows[#sub_rows + 1] = ui.el("div", { key = "subtask-add-row", class = "fb-sub-add-row" }, {
+		ui.el("div", { key = "subtask-input-wrap", class = "fb-sub-add-input" }, {
+			ui.node("input", {
+				key = "subtask-input",
+				text = modal.subtask_draft,
+				cursor = modal.subtask_cursor,
+				placeholder = "Add a subtask…",
+				aria = "Add a subtask",
+			}),
+		}),
+		ui.button("Add", {
+			key = "subtask-add-btn",
+			icon = "plus",
+			size = "sm",
+			variant = "quiet",
+			disabled = trim(modal.subtask_draft) == "",
+			actions = { click = "add_subtask" },
+		}),
+	})
+	children[#children + 1] = ui.el("div", { key = "subtasks", class = "fb-insp-section" }, sub_rows)
 
 	if meta.notes_md ~= "" then
+		children[#children + 1] = ui.rule("")
 		children[#children + 1] = ui.el("div", { key = "notes", class = "fb-insp-section" }, {
 			ui.text({ ui.span("Notes", "strong") }),
 			ui.md(meta.notes_md, { run = false }),
-		})
-	end
-
-	if meta.sub_total == 0 and meta.notes_md == "" then
-		children[#children + 1] = ui.text({
-			ui.span("No subtasks or notes yet. Add indented lines under this card in Markdown to show them here.", "muted"),
 		})
 	end
 
@@ -2371,12 +2738,13 @@ local function inspector_overlay(state: State): Node?
 end
 
 local function diff_overlay(state: State): Node?
-	if not (state.show_diff and state.conflict) then
+	if not state.conflict then
 		return nil
 	end
+	local display_name = basename(clean_display_path(state.path))
 	local local_text = serialize(state)
 	local disk_text = state.conflict_disk_text or ""
-	local patch = unified_diff(disk_text, local_text, basename(state.path))
+	local patch = unified_diff(disk_text, local_text, display_name)
 	return ui.node("overlay", {
 		key = "diff-modal",
 		anchor = "center",
@@ -2384,10 +2752,10 @@ local function diff_overlay(state: State): Node?
 		modal = true,
 		icon = "warn",
 		head = "Board changed on disk",
-		meta = basename(state.path),
+		meta = display_name,
 		["end"] = "layer.diff-modal.close",
 		foot = "layer.diff-modal.foot",
-		actions = { outside = "close_diff" },
+		actions = { outside = "close_modal" },
 	}, {
 		ui.button("", {
 			key = "close",
@@ -2395,7 +2763,7 @@ local function diff_overlay(state: State): Node?
 			size = "sm",
 			variant = "quiet",
 			title = "Close diff",
-			actions = { click = "close_diff" },
+			actions = { click = "close_modal" },
 		}),
 		ui.diff(patch, state.path),
 		ui.node("row", { key = "foot", gap = "sm", justify = "end" }, {
@@ -2404,7 +2772,7 @@ local function diff_overlay(state: State): Node?
 				size = "sm",
 				variant = "quiet",
 				keys = { "esc" },
-				actions = { click = "close_diff" },
+				actions = { click = "close_modal" },
 			}),
 			ui.button("Reload from disk", {
 				key = "reload",
@@ -2422,12 +2790,130 @@ local function diff_overlay(state: State): Node?
 	})
 end
 
+local function confirm_delete_lane_overlay(state: State, lane_id: number): Node?
+	local _, lane = find_lane_by_id(state, lane_id)
+	if lane == nil then
+		return nil
+	end
+	local count = #lane.cards
+	local noun = if count == 1 then "card" else "cards"
+	local prompt = "Delete '" .. lane.title .. "' and its " .. tostring(count) .. " " .. noun .. "?"
+	return ui.node("overlay", {
+		key = "confirm-delete-lane",
+		anchor = "center",
+		size = "sm",
+		modal = true,
+		icon = "trash",
+		head = "Delete lane?",
+		meta = lane.title,
+		["end"] = "layer.confirm-delete-lane.close",
+		foot = "layer.confirm-delete-lane.foot",
+		actions = { outside = "close_modal" },
+	}, {
+		ui.button("", {
+			key = "close",
+			icon = "x",
+			size = "sm",
+			variant = "quiet",
+			title = "Cancel",
+			actions = { click = "close_modal" },
+		}),
+		ui.text({ ui.span(prompt) }),
+		ui.text({ ui.span("You can undo this with " .. undo_hint() .. ".", "muted") }),
+		ui.node("row", { key = "foot", gap = "sm", justify = "end" }, {
+			ui.button("Cancel", {
+				key = "cancel",
+				size = "sm",
+				variant = "quiet",
+				keys = { "esc" },
+				actions = { click = "close_modal" },
+			}),
+			ui.button("Delete lane", {
+				key = "confirm",
+				icon = "trash",
+				size = "sm",
+				variant = "danger",
+				actions = { click = "confirm_delete_lane:" .. lane.id },
+			}),
+		}),
+	})
+end
+
+local function shortcuts_overlay(): Node
+	local nav_items: { { Spans } } = {
+		{ { ui.span("↑ ↓ ← →", "key") }, "Move card selection" },
+		{ { ui.span("Esc", "key") }, "Close overlay, clear filter, or deselect" },
+	}
+	local card_items: { { Spans } } = {
+		{ { ui.span("Space", "key") }, "Toggle card complete" },
+		{ { ui.span("Enter", "key") }, "Edit selected card" },
+		{ { ui.span("i", "key"), " / ", ui.span("Shift+Enter", "key") }, "Toggle card inspector" },
+		{ { ui.span("o", "key") }, "New card below selection" },
+		{ { ui.span("n", "key") }, "New card at bottom of lane" },
+		{ { ui.span("[", "key"), " / ", ui.span("]", "key") }, "Reorder card up or down" },
+		{ { ui.span("Shift+←", "key"), " / ", ui.span("Shift+→", "key") }, "Move card to adjacent lane" },
+		{ { ui.span("Delete", "key") }, "Delete selected card" },
+	}
+	local view_items: { { Spans } } = {
+		{ { ui.span("/", "key") }, "Focus filter (use #tag for exact tag match)" },
+		{ { ui.span("v", "key") }, "Switch Board / List view" },
+		{ { ui.span("Shift+X", "key") }, "Hide or show completed cards" },
+		{ { ui.span("Cmd+Z", "key"), " / ", ui.span("Ctrl+Z", "key") }, "Undo board change" },
+		{ { ui.span("Cmd+Shift+Z", "key"), " / ", ui.span("Ctrl+Y", "key") }, "Redo board change" },
+		{ { ui.span("?", "key") }, "Show keyboard shortcuts" },
+	}
+	return ui.node("overlay", {
+		key = "shortcuts-modal",
+		anchor = "center",
+		size = "md",
+		modal = true,
+		icon = "kanban",
+		head = "Keyboard shortcuts",
+		["end"] = "layer.shortcuts-modal.close",
+		foot = "layer.shortcuts-modal.foot",
+		actions = { outside = "close_modal" },
+	}, {
+		ui.button("", {
+			key = "close",
+			icon = "x",
+			size = "sm",
+			variant = "quiet",
+			title = "Close shortcuts",
+			actions = { click = "close_modal" },
+		}),
+		ui.el("div", { key = "group-nav", class = "fb-shortcuts-group" }, {
+			ui.text({ ui.span("Navigation", "strong") }),
+			ui.kv(nav_items),
+		}),
+		ui.el("div", { key = "group-cards", class = "fb-shortcuts-group" }, {
+			ui.text({ ui.span("Cards", "strong") }),
+			ui.kv(card_items),
+		}),
+		ui.el("div", { key = "group-view", class = "fb-shortcuts-group" }, {
+			ui.text({ ui.span("View & history", "strong") }),
+			ui.kv(view_items),
+		}),
+		ui.node("row", { key = "foot", gap = "sm", justify = "end" }, {
+			ui.button("Close", {
+				key = "done",
+				size = "sm",
+				variant = "quiet",
+				keys = { "esc" },
+				actions = { click = "close_modal" },
+			}),
+		}),
+	})
+end
+
 local function empty_starter_view(state: State): Node
 	return ui.el("div", { key = "content", class = "fb-empty" }, {
 		ui.el("div", { key = "card", class = "fb-empty-card" }, {
 			ui.text({ ui.span("Empty board", "title") }),
 			ui.text({
-				ui.span("No lanes found in " .. basename(state.path) .. ". Start with default lanes or add your own.", "muted"),
+				ui.span(
+					"No lanes found in " .. basename(clean_display_path(state.path)) .. ". Start with default lanes or add your own.",
+					"muted"
+				),
 			}),
 			ui.node("row", { key = "actions", gap = "sm" }, {
 				ui.button("Create Todo / Doing / Done", {
@@ -2447,10 +2933,60 @@ local function empty_starter_view(state: State): Node
 	})
 end
 
+local function empty_filter_view(state: State): Node
+	local query = trim(state.filter)
+	local detail: string
+	if query ~= "" and state.hide_done then
+		detail = "No open cards match \"" .. query .. "\" while completed cards are hidden."
+	elseif query ~= "" then
+		detail = "No cards match \"" .. query .. "\"."
+	else
+		detail = "All cards on this board are completed and currently hidden."
+	end
+	local action_nodes: { Node } = {}
+	if query ~= "" then
+		action_nodes[#action_nodes + 1] = ui.button("Clear filter", {
+			key = "clear-filter",
+			icon = "x",
+			variant = "primary",
+			actions = { click = "clear" },
+		})
+	end
+	if state.hide_done then
+		action_nodes[#action_nodes + 1] = ui.button("Show done cards", {
+			key = "show-done",
+			icon = "eye",
+			variant = if query == "" then "primary" else "quiet",
+			actions = { click = "hide_done" },
+		})
+	end
+	return ui.el("div", { key = "content", class = "fb-empty" }, {
+		ui.el("div", { key = "card", class = "fb-empty-card" }, {
+			ui.text({ ui.span("No matching cards", "title") }),
+			ui.text({ ui.span(detail, "muted") }),
+			ui.node("row", { key = "actions", gap = "sm" }, action_nodes),
+		}),
+	})
+end
+
 local function build_view(state: State, _cx: BlockCx): BlockView
+	local has_filter = trim(state.filter) ~= ""
+	local total_cards = 0
+	local total_visible_cards = 0
+	for _, lane in ipairs(state.lanes) do
+		total_cards += #lane.cards
+		total_visible_cards += #visible_cards(state, lane)
+	end
+	local all_filtered_out = #state.lanes > 0
+		and state.editing == nil
+		and total_visible_cards == 0
+		and (has_filter or (state.hide_done and total_cards > 0))
+
 	local content: Node
 	if #state.lanes == 0 and state.editing == nil then
 		content = empty_starter_view(state)
+	elseif all_filtered_out then
+		content = empty_filter_view(state)
 	elseif state.view == "board" then
 		local packed = packed_visible_columns(state)
 		local groups: { { key: string, lanes: { Node } } } = {}
@@ -2517,21 +3053,49 @@ local function build_view(state: State, _cx: BlockCx): BlockView
 	end
 
 	local children: { Node } = { toolbar(state) }
-	if state.error then
-		children[#children + 1] = ui.el("div", { key = "error", class = "fb-error" }, {
-			ui.text({ ui.span(state.error, "error") }),
-		})
-	end
 	if state.conflict then
-		children[#children + 1] = ui.node("row", { key = "conflict", gap = "sm" }, {
-			ui.button("Reload from disk", { key = "reload", icon = "repeat", size = "sm", actions = { click = "refresh" } }),
-			ui.button("View diff", { key = "diff", icon = "warn", size = "sm", actions = { click = "show_diff" } }),
-			ui.button("Overwrite", { key = "overwrite", size = "sm", variant = "danger", actions = { click = "force_write" } }),
+		children[#children + 1] = ui.el("div", { key = "conflict", class = "fb-banner fb-banner-warn" }, {
+			ui.el("div", { key = "msg", class = "fb-banner-text" }, {
+				ui.text({
+					ui.span("Board changed on disk", "strong"),
+					ui.span(" · " .. (state.error or "Reload from disk, inspect the diff, or overwrite."), "muted"),
+				}),
+			}),
+			ui.node("row", { key = "actions", gap = "sm" }, {
+				ui.button("Reload from disk", { key = "reload", icon = "repeat", size = "sm", actions = { click = "refresh" } }),
+				ui.button("View diff", { key = "diff", icon = "warn", size = "sm", actions = { click = "show_diff" } }),
+				ui.button("Overwrite", { key = "overwrite", size = "sm", variant = "danger", actions = { click = "force_write" } }),
+			}),
+		})
+	elseif state.error then
+		children[#children + 1] = ui.el("div", { key = "error", class = "fb-banner fb-banner-error" }, {
+			ui.el("div", { key = "msg", class = "fb-banner-text" }, {
+				ui.text({ ui.span(state.error, "error") }),
+			}),
+			ui.button("", {
+				key = "dismiss",
+				icon = "x",
+				size = "sm",
+				variant = "quiet",
+				title = "Dismiss error",
+				aria = "Dismiss error",
+				actions = { click = "clear_error" },
+			}),
 		})
 	end
 	children[#children + 1] = content
 
-	local overlay = diff_overlay(state) or inspector_overlay(state)
+	local overlay: Node? = nil
+	local modal = state.modal
+	if modal.kind == "diff" then
+		overlay = diff_overlay(state)
+	elseif modal.kind == "confirm_delete_lane" then
+		overlay = confirm_delete_lane_overlay(state, modal.lane_id)
+	elseif modal.kind == "shortcuts" then
+		overlay = shortcuts_overlay()
+	elseif modal.kind == "inspector" then
+		overlay = inspector_overlay(state, modal)
+	end
 	return {
 		main = ui.col({ ui.el("div", { key = "root", class = "fb-root" }, children) }),
 		layer = if overlay then ui.col({ overlay }) else nil,
@@ -2555,14 +3119,25 @@ local function edit_key(state: State, target: string, key: Key, cx: BlockCx): bo
 		cx:frame({ { "focus", tern.json.null } })
 		return true
 	end
+	if target == "subtask" and state.modal.kind ~= "inspector" then
+		state.focus = nil
+		cx:frame({ { "focus", tern.json.null } })
+		return true
+	end
 
 	if key.name == "enter" then
 		if target == "editor" then
 			commit_editor(state, cx)
+			cx:frame({ { "focus", tern.json.null } })
+		elseif target == "subtask" then
+			if not add_subtask_from_draft(state, cx) then
+				state.focus = nil
+				cx:frame({ { "focus", tern.json.null } })
+			end
 		else
 			state.focus = nil
+			cx:frame({ { "focus", tern.json.null } })
 		end
-		cx:frame({ { "focus", tern.json.null } })
 		return true
 	end
 
@@ -2607,9 +3182,23 @@ local function edit_key(state: State, target: string, key: Key, cx: BlockCx): bo
 		return false
 	end
 
-	local text = if target == "filter" then state.filter else (state.editing and state.editing.text) or ""
-	local cursor = if target == "filter" then state.filter_cursor else (state.editing and state.editing.cursor) or 0
-	local stack = if target == "filter" then state.filter_undo else (state.editing and state.editing.undo_stack)
+	local text = ""
+	local cursor = 0
+	local stack: { { text: string, cursor: number } }? = nil
+	local modal = state.modal
+	if target == "filter" then
+		text = state.filter
+		cursor = state.filter_cursor
+		stack = state.filter_undo
+	elseif target == "subtask" and modal.kind == "inspector" then
+		text = modal.subtask_draft
+		cursor = modal.subtask_cursor
+		stack = modal.subtask_undo
+	elseif state.editing then
+		text = state.editing.text
+		cursor = state.editing.cursor
+		stack = state.editing.undo_stack
+	end
 
 	if key.name == "backspace" then
 		if stack then
@@ -2646,6 +3235,9 @@ local function edit_key(state: State, target: string, key: Key, cx: BlockCx): bo
 	if target == "filter" then
 		state.filter = text
 		state.filter_cursor = cursor
+	elseif target == "subtask" and modal.kind == "inspector" then
+		modal.subtask_draft = text
+		modal.subtask_cursor = cursor
 	elseif state.editing then
 		state.editing.text = text
 		state.editing.cursor = cursor
@@ -2666,7 +3258,7 @@ local function visual_columns_for_nav(state: State): { NavColumn }
 			local col_cards: NavColumn = {}
 			for _, lane in ipairs(group) do
 				local lane_idx = lane_index_by_id[lane.id]
-				if lane_idx then
+				if lane_idx and state.folded[tostring(lane.id)] ~= true then
 					for _, card_idx in ipairs(visible_cards(state, lane)) do
 						table.insert(col_cards, { lane = lane_idx, card = card_idx })
 					end
@@ -2871,7 +3463,7 @@ local function reload_from_disk(state: State, cx: BlockCx?, preserve_ids: boolea
 			state.disk_text = nil
 			state.disk_hash = nil
 			state.selected = nil
-			state.inspecting = nil
+			close_modal(state, cx)
 		else
 			apply_doc(state, doc, text or "", preserve_ids)
 		end
@@ -2879,7 +3471,7 @@ local function reload_from_disk(state: State, cx: BlockCx?, preserve_ids: boolea
 			state.undo, state.redo = {}, {}
 			state.selected = nil
 			state.editing, state.focus = nil, nil
-			state.inspecting = nil
+			close_modal(state, cx)
 		end
 		clear_conflict(state, cx)
 		state.error = nil
@@ -2909,9 +3501,6 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 		return
 	end
 
-	local pending_lane = state.pending_delete_lane
-	state.pending_delete_lane = nil
-
 	if act == "complete_card" then
 		if state.editing then
 			commit_editor(state, cx)
@@ -2934,7 +3523,7 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 		return
 	end
 
-	if state.editing and act ~= "clear" and act ~= "close_diff" then
+	if state.editing and act ~= "clear" and act ~= "close_diff" and act ~= "close_modal" and act ~= "clear_error" then
 		commit_editor(state, cx)
 	end
 
@@ -2986,14 +3575,32 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 		reload_from_disk(state, cx, true, true)
 		return
 	end
+	if act == "clear_error" then
+		state.error = nil
+		return
+	end
 	if act == "show_diff" then
 		if state.conflict then
-			state.show_diff = true
+			close_modal(state, cx)
+			state.modal = { kind = "diff" }
 		end
 		return
 	end
-	if act == "close_diff" then
-		state.show_diff = false
+	if act == "show_shortcuts" then
+		if state.modal.kind == "shortcuts" then
+			close_modal(state, cx)
+		else
+			close_modal(state, cx)
+			state.modal = { kind = "shortcuts" }
+		end
+		return
+	end
+	if act == "close_diff" or act == "close_modal" or act == "close_inspector" then
+		close_modal(state, cx)
+		return
+	end
+	if act == "add_subtask" then
+		add_subtask_from_draft(state, cx)
 		return
 	end
 	if act == "force_write" then
@@ -3023,14 +3630,10 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 		if cid then
 			local l, c = find_card_by_id(state, cid)
 			if l and c then
-				state.inspecting = cid
+				open_inspector(state, cid)
 				state.selected = { lane = l, card = c }
 			end
 		end
-		return
-	end
-	if act == "close_inspector" then
-		state.inspecting = nil
 		return
 	end
 	if act == "toggle_inspected" then
@@ -3063,7 +3666,7 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 	end
 	if act == "copy_path" then
 		cx:copy(state.path)
-		cx:toast("info", "Copied board path", state.path)
+		cx:toast("info", "Copied board path", clean_display_path(state.path))
 		return
 	end
 	if act == "close" then
@@ -3099,8 +3702,8 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 			local li, ci = find_card_by_id(state, card_id)
 			if li and ci then
 				state.selected = { lane = li, card = ci }
-				if state.inspecting ~= nil then
-					state.inspecting = card_id
+				if state.modal.kind == "inspector" then
+					open_inspector(state, card_id)
 				end
 			end
 		end
@@ -3130,7 +3733,9 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 		if card_id then
 			local li, ci = find_card_by_id(state, card_id)
 			if li and ci then
-				state.inspecting = nil
+				if state.modal.kind == "inspector" then
+					close_modal(state, cx)
+				end
 				start_card_edit(state, cx, li, ci, nil)
 			end
 		end
@@ -3164,17 +3769,9 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 	if card_id_s then
 		local card_id = tonumber(card_id_s)
 		if card_id then
-			local li, ci, lane = find_card_by_id(state, card_id)
-			if li and ci and lane then
-				remember(state)
-				remove_card(lane, ci)
-				state.selected = nil
-				if state.inspecting == card_id then
-					state.inspecting = nil
-				end
-				clear_editing(state, cx)
-				write_board(state, cx)
-				cx:toast("info", "Card deleted", "Press Ctrl+Z to undo")
+			local li, ci = find_card_by_id(state, card_id)
+			if li and ci then
+				delete_card_at(state, li, ci, cx)
 			end
 		end
 		return
@@ -3235,15 +3832,23 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 	lane_id_s = act:match("^delete_lane:(%d+)$")
 	if lane_id_s then
 		local lane_id = tonumber(lane_id_s)
+		if lane_id then
+			local _, lane = find_lane_by_id(state, lane_id)
+			if lane then
+				close_modal(state, cx)
+				state.modal = { kind = "confirm_delete_lane", lane_id = lane_id }
+			end
+		end
+		return
+	end
+	lane_id_s = act:match("^confirm_delete_lane:(%d+)$")
+	if lane_id_s then
+		local lane_id = tonumber(lane_id_s)
 		if not lane_id then
 			return
 		end
 		local index, lane = find_lane_by_id(state, lane_id)
 		if lane and index then
-			if pending_lane ~= lane_id then
-				state.pending_delete_lane = lane_id
-				return
-			end
 			remember(state)
 			local carried: { string } = {}
 			for anchor = 0, #lane.cards do
@@ -3268,14 +3873,7 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 					end
 				end
 			end
-			if state.inspecting then
-				for _, card in ipairs(lane.cards) do
-					if card.id == state.inspecting then
-						state.inspecting = nil
-						break
-					end
-				end
-			end
+			close_modal(state, cx)
 			table.remove(state.lanes, index)
 			if state.selected then
 				if state.selected.lane == index then
@@ -3292,6 +3890,9 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 				end
 			end
 			write_board(state, cx)
+			cx:toast("info", "Lane deleted", "Press " .. undo_hint() .. " to undo")
+		else
+			close_modal(state, cx)
 		end
 		return
 	end
@@ -3406,6 +4007,10 @@ local function resolve_board_path(cx: BlockCx, raw: string?): (string, string?)
 	return chosen, "Unable to resolve relative board path without a working directory or home folder."
 end
 
+local function matches_char(key: Key, ch: string): boolean
+	return key.text == ch or (not key.shift and key.name == ch)
+end
+
 tern.block.define("board", {
 	features = { "edit", "undo" },
 	font = "sans",
@@ -3453,7 +4058,6 @@ tern.block.define("board", {
 			disk_hash = if text then tern.sha256(text) else nil,
 			conflict = false,
 			conflict_disk_text = nil,
-			show_diff = false,
 			cols = cx.cols,
 			filter = "",
 			filter_cursor = 0,
@@ -3464,8 +4068,7 @@ tern.block.define("board", {
 			editing = nil,
 			focus = nil,
 			selected = nil,
-			inspecting = nil,
-			pending_delete_lane = nil,
+			modal = { kind = "none" },
 			undo = {},
 			redo = {},
 			error = err,
@@ -3479,7 +4082,7 @@ tern.block.define("board", {
 	end,
 
 	title = function(state: State): string?
-		return basename(state.path) .. " · Flow Board"
+		return basename(clean_display_path(state.path)) .. " · Flow Board"
 	end,
 
 	resize = function(state: State, cols: number, _rows: number, _cx: BlockCx)
@@ -3497,35 +4100,54 @@ tern.block.define("board", {
 		if state.focus == "editor" then
 			return edit_key(state, "editor", key, cx)
 		end
-		if state.show_diff then
+		if state.focus == "subtask" then
+			return edit_key(state, "subtask", key, cx)
+		end
+		if state.modal.kind == "diff" or state.modal.kind == "confirm_delete_lane" or state.modal.kind == "shortcuts" then
 			if key.name == "escape" then
-				state.show_diff = false
+				close_modal(state, cx)
+				return true
+			end
+			if state.modal.kind == "shortcuts" and not key.ctrl and not key.meta and not key.alt and (key.text == "?" or key.name == "?") then
+				close_modal(state, cx)
 				return true
 			end
 			return false
 		end
-		if key.ctrl and key.name == "z" then
-			undo(state, cx)
+
+		local no_mod = not key.ctrl and not key.meta and not key.alt
+		local primary_mod = (key.ctrl or key.meta) and not key.alt
+		if primary_mod and key.name == "z" then
+			if key.shift then
+				redo(state, cx)
+			else
+				undo(state, cx)
+			end
 			return true
 		end
-		if key.ctrl and key.name == "y" then
+		if primary_mod and not key.shift and key.name == "y" then
 			redo(state, cx)
 			return true
 		end
-		if key.shift and key.name == "x" then
+		if no_mod and key.shift and key.name == "x" then
 			state.hide_done = not state.hide_done
 			return true
 		end
-		if key.text == "/" and not key.ctrl and not key.meta and not key.alt then
+		if no_mod and matches_char(key, "/") then
 			state.focus = "filter"
 			cx:frame({ { "focus", FILTER_NODE_ID } })
 			return true
 		end
-		if key.text == "v" and not key.ctrl and not key.meta and not key.alt then
+		if no_mod and matches_char(key, "v") then
 			state.view = if state.view == "board" then "list" else "board"
 			return true
 		end
-		if key.text == "n" and not key.ctrl and not key.meta and not key.alt then
+		if no_mod and (key.text == "?" or key.name == "?") then
+			close_modal(state, cx)
+			state.modal = { kind = "shortcuts" }
+			return true
+		end
+		if no_mod and matches_char(key, "n") then
 			local lane_index = if state.selected then state.selected.lane else 1
 			local lane = state.lanes[lane_index]
 			if lane == nil then
@@ -3534,7 +4156,7 @@ tern.block.define("board", {
 			start_card_edit(state, cx, lane_index, nil, #lane.cards + 1)
 			return true
 		end
-		if key.text == "o" and not key.ctrl and not key.meta and not key.alt then
+		if no_mod and matches_char(key, "o") then
 			local lane_index = if state.selected then state.selected.lane else 1
 			local lane = state.lanes[lane_index]
 			if lane == nil then
@@ -3544,10 +4166,10 @@ tern.block.define("board", {
 			start_card_edit(state, cx, lane_index, nil, at)
 			return true
 		end
-		if (key.text == "[" or key.text == "]") and not key.ctrl and not key.meta and not key.alt then
+		if no_mod and (matches_char(key, "[") or matches_char(key, "]")) then
 			local lane, card, card_index = selected_card(state)
 			if lane and card and card_index and state.selected then
-				local target_idx = if key.text == "[" then card_index - 1 else card_index + 1
+				local target_idx = if matches_char(key, "[") then card_index - 1 else card_index + 1
 				if target_idx >= 1 and target_idx <= #lane.cards then
 					move_card_to_lane(state, state.selected.lane, card_index, state.selected.lane, target_idx, cx)
 					return true
@@ -3555,7 +4177,7 @@ tern.block.define("board", {
 			end
 			return false
 		end
-		if key.shift and (key.name == "left" or key.name == "right") then
+		if no_mod and key.shift and (key.name == "left" or key.name == "right") then
 			local lane, card, card_index = selected_card(state)
 			if lane and card and card_index and state.selected then
 				local target_lane = if key.name == "left" then state.selected.lane - 1 else state.selected.lane + 1
@@ -3566,42 +4188,48 @@ tern.block.define("board", {
 			end
 			return false
 		end
-		if (key.text == "i" and not key.ctrl and not key.meta and not key.alt) or (key.shift and key.name == "enter") then
+		if (no_mod and matches_char(key, "i")) or (no_mod and key.shift and key.name == "enter") then
 			local _, card = selected_card(state)
 			if card then
-				state.inspecting = if state.inspecting == card.id then nil else card.id
+				if inspected_card_id(state) == card.id then
+					close_modal(state, cx)
+				else
+					open_inspector(state, card.id)
+				end
 				return true
 			end
 			return false
 		end
-		if key.name == "space" then
+		if no_mod and not key.shift and key.name == "space" then
 			local lane, card, card_index = selected_card(state)
 			if lane and card and card_index and state.selected then
 				toggle_card(state, state.selected.lane, card_index, not card.done, cx)
 				return true
 			end
 		end
-		if key.name == "enter" and not key.shift then
+		if no_mod and not key.shift and key.name == "enter" then
 			local lane, card, card_index = selected_card(state)
 			if lane and card and card_index and state.selected then
-				state.inspecting = nil
+				if state.modal.kind == "inspector" then
+					close_modal(state, cx)
+				end
 				start_card_edit(state, cx, state.selected.lane, card_index, nil)
 				return true
 			end
 		end
-		if (key.name == "up" or key.name == "down" or key.name == "left" or key.name == "right") and not key.shift then
+		if no_mod and not key.shift and (key.name == "up" or key.name == "down" or key.name == "left" or key.name == "right") then
 			move_selection(state, key.name)
-			if state.inspecting ~= nil then
+			if state.modal.kind == "inspector" then
 				local _, card = selected_card(state)
 				if card then
-					state.inspecting = card.id
+					open_inspector(state, card.id)
 				end
 			end
 			return true
 		end
-		if key.name == "escape" then
-			if state.inspecting ~= nil then
-				state.inspecting = nil
+		if no_mod and key.name == "escape" then
+			if state.modal.kind ~= "none" then
+				close_modal(state, cx)
 				return true
 			end
 			if state.filter ~= "" then
@@ -3615,19 +4243,10 @@ tern.block.define("board", {
 			end
 			return false
 		end
-		if key.name == "delete" then
+		if no_mod and key.name == "delete" then
 			local lane, card, card_index = selected_card(state)
 			if lane and card and card_index and state.selected then
-				local deleted_id = card.id
-				remember(state)
-				remove_card(lane, card_index)
-				state.selected = nil
-				if state.inspecting == deleted_id then
-					state.inspecting = nil
-				end
-				clear_editing(state, cx)
-				write_board(state, cx)
-				cx:toast("info", "Card deleted", "Press Ctrl+Z to undo")
+				delete_card_at(state, state.selected.lane, card_index, cx)
 				return true
 			end
 		end
@@ -3639,6 +4258,10 @@ tern.block.define("board", {
 			local had_editor = state.focus == "editor"
 			local act = tostring(event.act or "")
 			if state.focus == "filter" and act ~= "clear" and act ~= "viewport" and act ~= "reload_external" then
+				state.focus = nil
+				cx:frame({ { "focus", tern.json.null } })
+			end
+			if state.focus == "subtask" and act ~= "add_subtask" and act ~= "viewport" and act ~= "reload_external" then
 				state.focus = nil
 				cx:frame({ { "focus", tern.json.null } })
 			end
@@ -3696,6 +4319,13 @@ tern.block.define("board", {
 				state.focus = "filter"
 			elseif id:match("%.card%-editor$") or id:match("%.lane%-editor$") then
 				state.focus = "editor"
+			elseif id:match("%.subtask%-input$") and state.modal.kind == "inspector" then
+				if state.editing then
+					commit_editor(state, cx)
+				end
+				state.focus = "subtask"
+			else
+				state.focus = nil
 			end
 			cx:frame({ { "focus", event.id or tern.json.null } })
 			return
@@ -3703,7 +4333,16 @@ tern.block.define("board", {
 		if event.ev == "edit" then
 			local id = tostring(event.id or "")
 			local is_filter = id:match("%.filter$") ~= nil
-			local current = if is_filter then state.filter else (state.editing and state.editing.text) or ""
+			local is_subtask = id:match("%.subtask%-input$") ~= nil
+			local modal = state.modal
+			local current = ""
+			if is_filter then
+				current = state.filter
+			elseif is_subtask and modal.kind == "inspector" then
+				current = modal.subtask_draft
+			elseif state.editing then
+				current = state.editing.text
+			end
 			local len = tonumber(event.len)
 			if len ~= nil and len ~= utf16_len(current) then
 				return
@@ -3719,6 +4358,12 @@ tern.block.define("board", {
 				end
 				state.filter = splice16(state.filter, from, to, insert)
 				state.filter_cursor = cursor
+			elseif is_subtask and modal.kind == "inspector" then
+				if changed then
+					push_edit_snapshot(modal.subtask_undo, modal.subtask_draft, modal.subtask_cursor)
+				end
+				modal.subtask_draft = splice16(modal.subtask_draft, from, to, insert)
+				modal.subtask_cursor = cursor
 			elseif state.editing then
 				if changed then
 					push_edit_snapshot(state.editing.undo_stack, state.editing.text, state.editing.cursor)
@@ -3735,6 +4380,17 @@ tern.block.define("board", {
 				if prev then
 					state.filter = prev.text
 					state.filter_cursor = prev.cursor
+				end
+				return
+			end
+			if id:match("%.subtask%-input$") or state.focus == "subtask" then
+				local modal = state.modal
+				if modal.kind == "inspector" then
+					local prev = table.remove(modal.subtask_undo)
+					if prev then
+						modal.subtask_draft = prev.text
+						modal.subtask_cursor = prev.cursor
+					end
 				end
 				return
 			end

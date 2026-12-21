@@ -8,8 +8,8 @@ The plugin edits Markdown in place with lossless round-tripping: indented subtas
 
 - **Packed responsive layout.** Lanes stay in file order, pack into balanced scrolling columns across the available pane width, and smoothly glide with layout animations (`transition = "layout"`) when moved, checked, or repacked. Active filters pack only visible lanes.
 - **Native drag-and-drop.** Drag cards to reorder within a lane or drop cards onto another lane or card to move them across lanes.
-- **Rich card metadata.** Standard Markdown `#tags` (click a tag pill to filter), `due:YYYY-MM-DD` / `@due(YYYY-MM-DD)` dates with overdue and due-today tones, subtask progress counters (`2/4`), and note indicators.
-- **Docked Card Inspector.** Press `i` or `Shift+Enter` (or click a card's metadata pills) to open a right-side sheet showing status, lane move buttons, interactive subtask checkboxes that toggle directly on disk, rendered Markdown notes (`run = false`), and a **Send to Agent** button (`tern-flowboard://agent?...`).
+- **Rich card metadata & inline formatting.** Renders inline `` `code` ``, `**bold**`, and `[links](url)` natively inside card titles, displays human-readable relative due dates (`Today`, `Tomorrow`, `Overdue · Apr 10`) with full ISO tooltips, supports exact `#tag` filtering (click any tag pill), subtask progress counters (`2/4`), and note indicators.
+- **Docked Card Inspector.** Press `i` or `Shift+Enter`, click the hover-revealed inspect icon on a card, or click metadata pills to open a right-side sheet showing status, lane move buttons, subtask progress bar, interactive subtask checkboxes, an inline **Add subtask** input that writes straight to disk, rendered Markdown notes (`run = false`), and a **Send to Agent** button (`tern-flowboard://agent?...`).
 - **Live external sync & conflict diff.** A lightweight host timer detects external file changes via SHA-256 and reloads in place while preserving card/lane IDs, selection, inspector state, and folded lanes. On write conflicts, the board reports a blocked status and offers **View diff**, **Reload from disk**, and **Overwrite**.
 - **Empty-board starter.** Opening an empty Markdown file offers a one-click **Create Todo / Doing / Done** setup.
 - **Widget bar integration.** Offers the `flowboard/progress` widget (`text`, `ring`, `bar`) showing open/total progress and an interactive hover card with **Done**, **Open**, and **Add** actions backed by plugin KV (zero UI-thread disk reads).
@@ -49,9 +49,11 @@ The manifest matches `TODO.md`, `TASKS.md`, `BOARD.md`, and `KANBAN.md`, so **Op
 | `/` | Focus the filter input |
 | `v` | Switch between Board and List view |
 | `Shift+X` | Toggle hiding done cards |
-| `Ctrl+Z` / `Ctrl+Y` | Undo / redo board changes (editor-local undo while editing) |
-| `Delete` | Delete selected card (with undo toast) |
-| `Escape` | Close diff / inspector, clear filter, cancel edit, or clear selection |
+| `Ctrl+Z` / `Cmd+Z` | Undo board changes (editor-local undo while editing) |
+| `Ctrl+Y` / `Cmd+Shift+Z` | Redo board changes |
+| `Delete` | Delete selected card (keeps adjacent selection, with undo toast) |
+| `?` | Show keyboard shortcuts overlay |
+| `Escape` | Close overlay, clear filter, cancel edit, or clear selection |
 
 ## File format
 
@@ -72,8 +74,8 @@ Carly can inspect and update boards through `plugins.flowboard`:
 ## Limitations
 
 - Flow Board is a plugin block alongside Tern's native board; use **Open with → Flow Board**, the Files button, or the palette commands to open it.
-- Inline card editing edits the card's first line; subtasks can be toggled in the Card Inspector, while multi-line notes are edited via **Open as Markdown**.
-- Deleting a lane removes its cards and asks for a second click on **Confirm delete lane**; non-card lines in the deleted lane are preserved in the preceding lane or preamble.
+- Inline card editing edits the card's first line; subtasks can be checked or added in the Card Inspector, while multi-line notes are edited via **Open as Markdown**.
+- Deleting a lane opens a confirmation modal naming the lane and card count; non-card lines in the deleted lane are preserved in the preceding lane or preamble.
 
 ## Development
 

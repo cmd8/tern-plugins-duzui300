@@ -40,9 +40,14 @@ type BoardSummary = {
 	top_cards: { SummaryCard }?,
 }
 
+local SYNC_INTERVAL_MS = 1500
+local INSPECT_DELAY_MS = 250
+
 local board_panes: { [number]: boolean } = {}
-local last_widths: { [number]: string } = {}
+local pane_paths: { [number]: string } = {}
 local sync_timer: TimerHandle? = nil
+local pending_inspect_timer: TimerHandle? = nil
+local pending_inspect_pane: number? = nil
 local last_summary_sig: string = ""
 
 local function trim(text: string): string
@@ -134,8 +139,29 @@ local function dirname(path: string): string
 	return dir
 end
 
+local function clean_display_path(path: string): string
+	local prefix8 = path:sub(1, 8):upper()
+	if prefix8 == "\\\\?\\UNC\\" then
+		return "\\\\" .. path:sub(9)
+	elseif prefix8 == "//?/UNC/" then
+		return "//" .. path:sub(9)
+	end
+	local prefix4 = path:sub(1, 4)
+	if prefix4 == "\\\\?\\" or prefix4 == "//?/" then
+		return path:sub(5)
+	end
+	return path
+end
+
 local function normalize_path(path: string): string
-	return path:gsub("\\", "/"):lower()
+	return clean_display_path(path):gsub("\\", "/"):lower()
+end
+
+local function display_board_name(summary: BoardSummary): string
+	if summary.name and summary.name ~= "" then
+		return clean_display_path(summary.name)
+	end
+	return basename(clean_display_path(summary.path))
 end
 
 local function read_summary(): BoardSummary?
@@ -251,12 +277,13 @@ local function publish_summary_from_snapshot(snap: BoardSnapshot, pane_id: numbe
 	end
 
 	local ok_time, now = pcall(os.time)
+	local display_path = clean_display_path(snap.path)
 	local next_summary: BoardSummary = {
 		pane = pane_id,
 		seq = seq,
 		path = snap.path,
-		name = basename(snap.path),
-		dir = dirname(snap.path),
+		name = basename(display_path),
+		dir = dirname(display_path),
 		open = if type(snap.open) == "number" then snap.open else open_count,
 		done = if type(snap.done) == "number" then snap.done else done_count,
 		overdue = overdue_count,
@@ -304,26 +331,6 @@ local function parse_query(url: string): { [string]: string }
 	return params
 end
 
-local function find_size(node: any): string?
-	if type(node) ~= "table" then
-		return nil
-	end
-	local value = node.value
-	if type(value) == "string" then
-		local width, _height = string.match(value, "^(%d+)×(%d+)$")
-		if width then
-			return width
-		end
-	end
-	for _, child in ipairs(node.children or {}) do
-		local found = find_size(child)
-		if found then
-			return found
-		end
-	end
-	return nil
-end
-
 local function has_board_panes(): boolean
 	return next(board_panes) ~= nil
 end
@@ -335,6 +342,16 @@ local function stop_sync()
 		end)
 		sync_timer = nil
 	end
+end
+
+local function cancel_pending_inspect()
+	if pending_inspect_timer then
+		pcall(function()
+			pending_inspect_timer:cancel()
+		end)
+		pending_inspect_timer = nil
+	end
+	pending_inspect_pane = nil
 end
 
 local schedule_sync: () -> ()
@@ -349,31 +366,25 @@ local function sync_once(cx: WindowCx?)
 		if pane.block == KIND then
 			live[pane.pane] = true
 			board_panes[pane.pane] = true
-			local ok, view = pcall(function()
-				return cx.session:view(pane.pane, { nodes = 50, depth = 3 })
-			end)
-			if ok and type(view) ~= "string" then
-				local width = find_size(view)
-				if width and last_widths[pane.pane] ~= width then
-					last_widths[pane.pane] = width
-					cx.session:event(pane.pane, { ev = "action", act = "viewport", value = width })
-				end
-			end
 		end
 	end
 	for pane_id in board_panes do
 		if not live[pane_id] then
 			board_panes[pane_id] = nil
-			last_widths[pane_id] = nil
+			pane_paths[pane_id] = nil
 		end
 	end
-	for pane_id in last_widths do
+	for pane_id in pane_paths do
 		if not live[pane_id] then
-			last_widths[pane_id] = nil
+			pane_paths[pane_id] = nil
 		end
 	end
 	local summary = read_summary()
 	if summary then
+		local summary_pane = summary.pane
+		if type(summary_pane) == "number" and live[summary_pane] and summary.path ~= "" then
+			pane_paths[summary_pane] = summary.path
+		end
 		local sig = summary_signature(summary)
 		if sig ~= last_summary_sig then
 			last_summary_sig = sig
@@ -389,7 +400,7 @@ schedule_sync = function()
 	if sync_timer ~= nil or not has_board_panes() then
 		return
 	end
-	sync_timer = tern.timer(500, sync_once)
+	sync_timer = tern.timer(SYNC_INTERVAL_MS, sync_once)
 end
 
 local function scan_panes(cx: WindowCx)
@@ -399,9 +410,16 @@ local function scan_panes(cx: WindowCx)
 			board_panes[pane.pane] = true
 		end
 	end
-	for pane_id in last_widths do
+	for pane_id in pane_paths do
 		if not board_panes[pane_id] then
-			last_widths[pane_id] = nil
+			pane_paths[pane_id] = nil
+		end
+	end
+	local summary = read_summary()
+	if summary then
+		local summary_pane = summary.pane
+		if type(summary_pane) == "number" and board_panes[summary_pane] and summary.path ~= "" then
+			pane_paths[summary_pane] = summary.path
 		end
 	end
 	if has_board_panes() then
@@ -422,7 +440,7 @@ tern.timer(1000, function(cx)
 	end
 end)
 
-tern.on("pane_created", function(ev: PaneEvent, cx: WindowCx)
+tern.on("pane_created", function(ev: PaneLifecycleEvent, cx: WindowCx)
 	local info = cx.session:pane(ev.pane)
 	if info and info.block == KIND then
 		board_panes[ev.pane] = true
@@ -430,9 +448,12 @@ tern.on("pane_created", function(ev: PaneEvent, cx: WindowCx)
 	end
 end)
 
-tern.on("pane_closed", function(ev: PaneEvent, _cx: WindowCx)
+tern.on("pane_closed", function(ev: PaneLifecycleEvent, _cx: WindowCx)
 	board_panes[ev.pane] = nil
-	last_widths[ev.pane] = nil
+	pane_paths[ev.pane] = nil
+	if pending_inspect_pane == ev.pane then
+		cancel_pending_inspect()
+	end
 	if not has_board_panes() then
 		stop_sync()
 	end
@@ -449,6 +470,7 @@ end)
 
 tern.on("unload", function()
 	stop_sync()
+	cancel_pending_inspect()
 end)
 
 local function notify_board_panes(cx: WindowCx, act: string, value: any?)
@@ -462,10 +484,11 @@ local function notify_board_panes(cx: WindowCx, act: string, value: any?)
 end
 
 local function find_summary_flowboard_pane(cx: WindowCx, summary: BoardSummary): number?
-	if type(summary.pane) ~= "number" then
+	local pane_id = summary.pane
+	if type(pane_id) ~= "number" then
 		return nil
 	end
-	local info = cx.session:pane(summary.pane)
+	local info = cx.session:pane(pane_id)
 	if info and info.block == KIND then
 		return info.pane
 	end
@@ -517,14 +540,27 @@ local function is_within_dir(norm_cwd: string, bdir: string): boolean
 	return bdir:sub(-1) == "/" or norm_cwd:sub(#bdir + 1, #bdir + 1) == "/"
 end
 
-local function open_path(cx: WindowCx, path: string, how: How)
+local function open_path(cx: WindowCx, path: string, how: How): number?
 	local pane = cx:new_block(KIND, { path }, how)
 	if pane == nil then
 		cx:toast("error", "Flow Board", "Flow Board isn't loaded on this host.")
-	else
-		board_panes[pane] = true
-		schedule_sync()
+		return nil
 	end
+	board_panes[pane] = true
+	pane_paths[pane] = path
+	schedule_sync()
+	return pane
+end
+
+local function board_title_name(title: string?): string?
+	if title == nil or title == "" then
+		return nil
+	end
+	local name = title:match("^(.-)%s·%sFlow Board$")
+	if name and name ~= "" then
+		return name
+	end
+	return nil
 end
 
 local function pick_best_board(
@@ -565,15 +601,29 @@ local function open_board(cx: WindowCx, how: How)
 		return
 	end
 
+	local focused_flowboard_pane: number? = nil
+	local focused_board_name: string? = nil
 	if info and info.block == KIND then
 		if how ~= "tab" then
 			cx.layout:focus(info.pane)
 			return
 		end
-		if summary and summary.path ~= "" then
+		if info.path and info.path ~= "" then
+			open_path(cx, info.path, how)
+			return
+		end
+		if summary and summary.pane == info.pane and summary.path ~= "" then
+			pane_paths[info.pane] = summary.path
 			open_path(cx, summary.path, how)
 			return
 		end
+		local known_path = pane_paths[info.pane]
+		if known_path and known_path ~= "" then
+			open_path(cx, known_path, how)
+			return
+		end
+		focused_flowboard_pane = info.pane
+		focused_board_name = board_title_name(info.title)
 	end
 
 	local focused_cwd = info and info.cwd
@@ -583,10 +633,37 @@ local function open_board(cx: WindowCx, how: How)
 			return
 		end
 		local list = boards or {}
+		if focused_flowboard_pane ~= nil then
+			for _, b in ipairs(list) do
+				if b.pane == focused_flowboard_pane then
+					open_path(fresh_cx, b.path, how)
+					return
+				end
+			end
+		end
 		if focused_path and focused_path ~= "" then
 			local norm = normalize_path(focused_path)
 			for _, b in ipairs(list) do
 				if normalize_path(b.path) == norm then
+					open_path(fresh_cx, b.path, how)
+					return
+				end
+			end
+		end
+		if focused_board_name ~= nil then
+			local target_name = focused_board_name:lower()
+			if focused_cwd and focused_cwd ~= "" then
+				local norm_cwd = normalize_path(focused_cwd)
+				for _, b in ipairs(list) do
+					local bdir = normalize_path(dirname(b.path))
+					if is_within_dir(norm_cwd, bdir) and basename(clean_display_path(b.path)):lower() == target_name then
+						open_path(fresh_cx, b.path, how)
+						return
+					end
+				end
+			end
+			for _, b in ipairs(list) do
+				if basename(clean_display_path(b.path)):lower() == target_name then
 					open_path(fresh_cx, b.path, how)
 					return
 				end
@@ -654,7 +731,7 @@ local function quick_add_flow(cx: WindowCx, preferred_path: string?)
 			end
 			cx2:pick({
 				items = lane_items,
-				placeholder = "Add card to lane in " .. basename(target_path),
+				placeholder = "Add card to lane in " .. basename(clean_display_path(target_path)),
 				icon = "kanban",
 				action = "choose lane",
 			}):next(function(picked, _pick_err, cx3)
@@ -786,8 +863,9 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 	local lane = params.lane or ""
 	local body = trim(params.body or "")
 	local cwd = params.cwd or ""
-	if cwd == "" and path ~= "" then
-		cwd = dirname(path)
+	local display_path = clean_display_path(path)
+	if cwd == "" and display_path ~= "" then
+		cwd = dirname(display_path)
 	end
 	if cwd == "" then
 		local focused = cx.session:focused()
@@ -796,11 +874,11 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 	end
 
 	local lines: { string } = {
-		"Work on this task from " .. (if path ~= "" then basename(path) else "the board") .. (if lane ~= "" then " (lane: " .. lane .. ")" else "") .. ":",
+		"Work on this task from " .. (if display_path ~= "" then basename(display_path) else "the board") .. (if lane ~= "" then " (lane: " .. lane .. ")" else "") .. ":",
 		"Task: " .. title,
 	}
-	if path ~= "" then
-		table.insert(lines, "Board file: " .. path)
+	if display_path ~= "" then
+		table.insert(lines, "Board file: " .. display_path)
 	end
 	if body ~= "" then
 		table.insert(lines, "")
@@ -854,7 +932,7 @@ tern.chrome.widget("progress", {
 		local rows: { WidgetCardRow } = {
 			{
 				id = "board",
-				label = truncate(summary.name or basename(summary.path), 40),
+				label = truncate(display_board_name(summary), 40),
 				text = tostring(open) .. " open · " .. tostring(done) .. " done"
 					.. (if overdue > 0 then " · " .. tostring(overdue) .. " overdue" else ""),
 				actions = {
@@ -898,6 +976,64 @@ tern.chrome.widget("progress", {
 	end,
 })
 
+local function find_matching_summary_card_id(
+	summary: BoardSummary,
+	needle_lane: string,
+	needle_raw: string,
+	needle_text: string
+): number?
+	local cards = summary.top_cards
+	if cards == nil then
+		return nil
+	end
+	for _, c in ipairs(cards) do
+		local c_raw = c.raw_text or c.text
+		if c.lane == needle_lane and (c_raw == needle_raw or c.text == needle_text) then
+			return c.id
+		end
+	end
+	for _, c in ipairs(cards) do
+		local c_raw = c.raw_text or c.text
+		if c_raw == needle_raw or c.text == needle_text then
+			return c.id
+		end
+	end
+	return nil
+end
+
+local function schedule_deferred_inspect(pane_id: number, card: SummaryCard, had_live_pane: boolean)
+	cancel_pending_inspect()
+	local fallback_id: string? = if had_live_pane then tostring(card.id) else nil
+	local needle_lane = card.lane
+	local needle_raw = card.raw_text or card.text
+	local needle_text = card.text
+	pending_inspect_pane = pane_id
+	pending_inspect_timer = tern.timer(INSPECT_DELAY_MS, function(timer_cx: WindowCx?)
+		pending_inspect_timer = nil
+		pending_inspect_pane = nil
+		if timer_cx == nil then
+			return
+		end
+		local info = timer_cx.session:pane(pane_id)
+		if info == nil or info.block ~= KIND then
+			return
+		end
+		local target_id: string? = fallback_id
+		local latest = read_summary()
+		if latest and latest.pane == pane_id then
+			local matched = find_matching_summary_card_id(latest, needle_lane, needle_raw, needle_text)
+			if matched ~= nil then
+				target_id = tostring(matched)
+			end
+		end
+		if target_id ~= nil then
+			pcall(function()
+				timer_cx.session:event(pane_id, { ev = "action", act = "inspect_card", value = target_id })
+			end)
+		end
+	end)
+end
+
 tern.on("widget_action", function(ev: WidgetActionEvent, cx: WindowCx): boolean?
 	if ev.widget ~= "progress" then
 		return false
@@ -934,7 +1070,10 @@ tern.on("widget_action", function(ev: WidgetActionEvent, cx: WindowCx): boolean?
 				cx.layout:focus(existing)
 				cx.session:event(existing, { ev = "action", act = "inspect_card", value = tostring(card.id) })
 			else
-				open_path(cx, summary.path, "beside")
+				local created = open_path(cx, summary.path, "beside")
+				if created ~= nil then
+					schedule_deferred_inspect(created, card, type(summary.pane) == "number")
+				end
 			end
 			return true
 		elseif ev.act == "done" then
@@ -998,7 +1137,7 @@ tern.carly.context(function(_cx: WindowCx): string?
 	local done = summary.done or 0
 	local overdue = summary.overdue or 0
 	local head = "Flow Board ("
-		.. (summary.name or basename(summary.path))
+		.. display_board_name(summary)
 		.. "): "
 		.. tostring(open)
 		.. " open, "
@@ -1038,7 +1177,7 @@ tern.carly.export("summary", {
 	end
 	return {
 		path = summary.path,
-		name = summary.name,
+		name = display_board_name(summary),
 		open = summary.open or 0,
 		done = summary.done or 0,
 		overdue = summary.overdue or 0,
