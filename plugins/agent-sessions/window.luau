@@ -16,8 +16,16 @@ local AGENT_LABEL = {
 local cached_recent: { any } = {}
 local cached_aliases_tags: { [string]: any } = {}
 local cached_live: { [string]: any } = {}
-local cached_live_json = ""
+local cached_hidden: { [string]: boolean } = {}
+local cached_live_sig: string? = nil
+local last_kv_reload_ms = 0
+local last_focused_cwd = ""
+local unloaded = false
+local window_started = false
 local sync_timer: TimerHandle? = nil
+local sync_first_at: number? = nil
+local followup_live_timer: TimerHandle? = nil
+local reload_timer: TimerHandle? = nil
 
 local function trim(s: string?): string
 	return (s or ""):match("^%s*(.-)%s*$") or ""
@@ -104,12 +112,60 @@ local function reload_caches()
 	cached_recent = (ok_r and type(rec) == "table") and rec or {}
 	cached_aliases_tags = kv_table("aliases_tags")
 	cached_live = kv_table("live_agents")
+	cached_hidden = kv_table("hidden")
+	last_kv_reload_ms = tern.now()
+end
+
+local function is_hidden(s: any): boolean
+	return cached_hidden[key_of(s)] == true
+end
+
+local function visible_rows_of(rows: { any }): { any }
+	local out: { any } = {}
+	for _, s in ipairs(rows) do
+		if not is_hidden(s) then
+			out[#out + 1] = s
+		end
+	end
+	return out
+end
+
+local function is_network_path(p: string): boolean
+	return p:sub(1, 2) == "\\\\" or p:sub(1, 2) == "//"
 end
 
 local CACHE_TTL_S = 120
-local recent_scan_running = false
-local last_background_scan = 0
-local active_scan_children: { [number]: any } = {}
+local SCAN_COOLDOWN_S = 10
+local SCAN_TIMEOUT_MS = 30000
+
+type ScanWaiter = (rows: { any }?, err: string?, cx: WindowCx?) -> ()
+
+type ScanRequestOpts = {
+	force: boolean?,
+	delay_ms: number?,
+	on_done: ScanWaiter?,
+}
+
+type ActiveScan = {
+	child: Child,
+	timer: TimerHandle?,
+}
+
+local active_scan_children: { [number]: ActiveScan } = {}
+
+local scan_coord: {
+	running: boolean,
+	dirty: boolean,
+	last_finished_at: number,
+	retry_timer: TimerHandle?,
+	waiters: { ScanWaiter },
+} = {
+	running = false,
+	dirty = false,
+	last_finished_at = 0,
+	retry_timer = nil,
+	waiters = {},
+}
 
 local function cache_is_fresh(): boolean
 	local ok, at = pcall(tern.kv.get, "recent_at")
@@ -155,43 +211,94 @@ local function insert_top(top: { any }, limit: number, row: any)
 	end
 end
 
+local function remove_by_key(top: { any }, key: string)
+	for i = 1, #top do
+		if key_of(top[i]) == key then
+			table.remove(top, i)
+			return
+		end
+	end
+end
+
 local function scan_recent_stream(
 	limit: number,
 	filter: ((any) -> boolean)?,
-	on_done: (any, string?, WindowCx?) -> ()
-)
+	on_done: (any, string?, WindowCx?) -> (),
+	is_cancelled: (() -> boolean)?
+): Child?
 	local top: { any } = {}
+	local seen: { [string]: number } = {}
 	local err_lines: { string } = {}
 	local spawned_pid: number? = nil
+	local spawned_child: Child? = nil
+	local timeout_timer: TimerHandle? = nil
+	local timed_out = false
+
 	local ok, child_or_err = pcall(function()
 		return tern.process.spawn({ "node", DIR .. "/scan.js", "--ndjson" }, {
 			env = { TERN_PLUGIN_DATA = DATA_DIR },
 			split = "lines",
 			stdout = function(line)
+				if unloaded then return end
+				if is_cancelled and is_cancelled() then
+					if spawned_child then
+						pcall(function() spawned_child:kill("terminate") end)
+					end
+					return
+				end
 				if line == "" then return end
 				local okj, row = pcall(tern.json.decode, line)
-				if okj and type(row) == "table" and row.agent and row.id then
-					if not filter or filter(row) then
-						insert_top(top, limit, row)
-					end
+				if not (okj and type(row) == "table" and row.agent and row.id) then
+					return
 				end
+				local k = key_of(row)
+				local t = row.time or 0
+				local prev_t = seen[k]
+				if prev_t ~= nil and t <= prev_t then
+					return
+				end
+				if #top >= limit and t <= (top[limit].time or 0) then
+					return
+				end
+				if filter and not filter(row) then
+					return
+				end
+				if prev_t ~= nil then
+					remove_by_key(top, k)
+				end
+				seen[k] = t
+				insert_top(top, limit, row)
 			end,
 			stderr = function(line)
+				if unloaded then return end
+				if is_cancelled and is_cancelled() then
+					if spawned_child then
+						pcall(function() spawned_child:kill("terminate") end)
+					end
+					return
+				end
 				local t = trim(line)
 				if t ~= "" and #err_lines < 5 then
 					err_lines[#err_lines + 1] = t
 				end
 			end,
 			exit = function(res, cx)
-				if spawned_pid then
-					active_scan_children[spawned_pid] = nil
+				if timeout_timer then
+					pcall(function() timeout_timer:cancel() end)
+					timeout_timer = nil
 				end
-				if res.status ~= 0 and #top == 0 then
-					local message = if type(res.stderr) == "string" and trim(res.stderr) ~= ""
-						then trim(res.stderr)
+				local exited_pid = res.pid or spawned_pid
+				if exited_pid then
+					active_scan_children[exited_pid] = nil
+				end
+				if unloaded then return end
+				if res.status ~= 0 then
+					local message = if timed_out
+						then "scan timed out"
+						elseif type(res.stderr) == "string" and trim(res.stderr) ~= "" then trim(res.stderr)
 						elseif #err_lines > 0 then table.concat(err_lines, "\n")
 						else "scan exited " .. tostring(res.status)
-					on_done(nil, message:sub(1, 200), cx)
+					on_done({}, message:sub(1, 200), cx)
 				else
 					on_done(top, nil, cx)
 				end
@@ -199,43 +306,108 @@ local function scan_recent_stream(
 		})
 	end)
 	if ok and child_or_err then
+		spawned_child = child_or_err
 		spawned_pid = child_or_err.pid
-		active_scan_children[spawned_pid] = child_or_err
+		timeout_timer = tern.timer(SCAN_TIMEOUT_MS, function()
+			timeout_timer = nil
+			if unloaded then return end
+			timed_out = true
+			pcall(function() child_or_err:kill("terminate") end)
+		end)
+		active_scan_children[spawned_pid] = {
+			child = child_or_err,
+			timer = timeout_timer,
+		}
+		return child_or_err
 	elseif not ok then
-		on_done(nil, tostring(child_or_err):sub(1, 200), nil)
+		if not unloaded then
+			on_done({}, tostring(child_or_err):sub(1, 200), nil)
+		end
 	end
+	return nil
 end
 
-local function background_scan_recent()
-	if recent_scan_running then
-		return
-	end
-	local now = os.time()
-	if now - last_background_scan < 30 then
-		return
-	end
-	last_background_scan = now
-	recent_scan_running = true
-	scan_recent_stream(RECENT_CACHE_MAX, nil, function(rows, err, _cx)
-		recent_scan_running = false
-		if err or not rows then
+local notify_manager_blocks: (cx: WindowCx, act: string) -> ()
+
+local function start_coordinated_scan()
+	if unloaded or scan_coord.running then return end
+	scan_coord.running = true
+	scan_recent_stream(RECENT_CACHE_MAX, nil, function(rows, err, cx)
+		scan_coord.running = false
+		if unloaded then
+			scan_coord.waiters = {}
+			scan_coord.dirty = false
 			return
 		end
-		persist_recent(rows)
-		tern.chrome.refresh()
+		local waiters = scan_coord.waiters
+		scan_coord.waiters = {}
+		local result_rows: { any }? = nil
+		if not err and rows then
+			scan_coord.last_finished_at = os.time()
+			result_rows = persist_recent(rows)
+			tern.chrome.refresh()
+			if cx then
+				notify_manager_blocks(cx, "recent-sync")
+			end
+		end
+		for _, w in ipairs(waiters) do
+			pcall(w, result_rows, err, cx)
+		end
+		if scan_coord.dirty and not scan_coord.retry_timer then
+			scan_coord.dirty = false
+			scan_coord.retry_timer = tern.timer(2000, function()
+				scan_coord.retry_timer = nil
+				if unloaded then return end
+				start_coordinated_scan()
+			end)
+		end
 	end)
 end
 
-local recent_refresh_timer: TimerHandle? = nil
+local function request_recent_scan(opts: ScanRequestOpts?)
+	if unloaded then return end
+	local o = opts or {}
+	local force = o.force == true
+	local delay_ms = o.delay_ms
+	local on_done = o.on_done
 
-local function schedule_recent_refresh()
-	if recent_refresh_timer then
+	if on_done then
+		scan_coord.waiters[#scan_coord.waiters + 1] = on_done
+	end
+
+	if scan_coord.running then
+		if not force then
+			scan_coord.dirty = true
+		end
 		return
 	end
-	recent_refresh_timer = tern.timer(2000, function()
-		recent_refresh_timer = nil
-		background_scan_recent()
-	end)
+
+	if force then
+		if scan_coord.retry_timer then
+			pcall(function() scan_coord.retry_timer:cancel() end)
+			scan_coord.retry_timer = nil
+		end
+		scan_coord.dirty = false
+		start_coordinated_scan()
+		return
+	end
+
+	local elapsed = os.time() - scan_coord.last_finished_at
+	local rem_ms = elapsed < SCAN_COOLDOWN_S and ((SCAN_COOLDOWN_S - elapsed) * 1000) or 0
+	local wait_ms = math.max(rem_ms, delay_ms or 1500)
+	scan_coord.dirty = true
+	if not scan_coord.retry_timer then
+		scan_coord.retry_timer = tern.timer(wait_ms, function()
+			scan_coord.retry_timer = nil
+			scan_coord.dirty = false
+			if unloaded then return end
+			start_coordinated_scan()
+		end)
+	end
+end
+
+local function schedule_recent_refresh(delay_ms: number?)
+	request_recent_scan({ delay_ms = delay_ms or 1500 })
 end
 
 local function display_title_of(s: any): string
@@ -378,9 +550,12 @@ local function compute_live_map(rows: { any }): { [string]: number }
 	return map
 end
 
+local sync_live_agents_now: (cx: WindowCx) -> ()
+
 local function focus_pane(cx: WindowCx, pane: number): boolean
 	local info = cx.session:pane(pane)
 	if not info then
+		sync_live_agents_now(cx)
 		cx:toast("info", "That agent pane is no longer open")
 		return false
 	end
@@ -391,7 +566,7 @@ local function focus_pane(cx: WindowCx, pane: number): boolean
 	return true
 end
 
-local function notify_manager_blocks(cx: WindowCx, act: string)
+notify_manager_blocks = function(cx: WindowCx, act: string)
 	for _, p in ipairs(cx.session:panes()) do
 		if p.block == BLOCK_KIND then
 			pcall(function()
@@ -408,6 +583,10 @@ local function open_manager(cx: WindowCx)
 				cx.layout:unpark(p.pane)
 			end
 			cx.layout:focus(p.pane)
+			pcall(function()
+				cx.session:event(p.pane, { ev = "action", id = "main", act = "kv-sync" })
+				cx.session:event(p.pane, { ev = "action", id = "main", act = cache_is_fresh() and "recent-sync" or "rescan" })
+			end)
 			return
 		end
 	end
@@ -417,8 +596,13 @@ local function open_manager(cx: WindowCx)
 		local info = cx.session:pane(focused_id)
 		if info and info.cwd and info.cwd ~= "" then
 			cwd = normalize_path(info.cwd)
-			pcall(tern.kv.set, "focused_cwd", cwd)
 		end
+	end
+	if cwd == "" and last_focused_cwd ~= "" then
+		cwd = last_focused_cwd
+	end
+	if cwd ~= "" then
+		pcall(tern.kv.set, "focused_cwd", cwd)
 	end
 	local args = cwd ~= "" and { cwd } or {}
 	local pane = cx:new_block(BLOCK_KIND, args)
@@ -444,7 +628,7 @@ local function resume_session(cx: WindowCx, s: any, bypass_override: boolean?, m
 	local effective_cwd = raw_cwd
 	if effective_cwd == "" then
 		effective_cwd = home_dir()
-	else
+	elseif not is_network_path(effective_cwd) then
 		local exists = false
 		pcall(function() exists = tern.fs.exists(effective_cwd) end)
 		if not exists then
@@ -490,79 +674,209 @@ local function handoff_to_carly(cx: WindowCx, s: any)
 	cx:ask_carly(table.concat(lines, "\n"))
 end
 
-local function sync_live_agents_now(cx: WindowCx)
-	local snapshot: { [string]: any } = {}
+local function live_snapshot_signature(snap: { [string]: any }): string
+	local keys: { string } = {}
+	for k in pairs(snap) do
+		keys[#keys + 1] = k
+	end
+	table.sort(keys)
+	local parts: { string } = {}
+	for i, k in ipairs(keys) do
+		local e = snap[k]
+		if type(e) == "table" then
+			parts[i] = tostring(e.pane or k)
+				.. "|" .. tostring(e.program or "")
+				.. "|" .. tostring(e.state or "")
+				.. "|" .. tostring(e.cwd or "")
+				.. "|" .. tostring(e.command or "")
+				.. "|" .. tostring(e.title or "")
+				.. "|" .. tostring(e.win or "")
+		end
+	end
+	return table.concat(parts, "\n")
+end
+
+sync_live_agents_now = function(cx: WindowCx)
+	local ok_wk, wk = pcall(function() return cx:window_key() end)
+	local scope_id = (ok_wk and type(wk) == "string") and wk or ""
+
+	local panes = cx.session:panes()
+	local pane_by_id: { [number]: PaneInfo } = {}
+	for _, p in ipairs(panes) do
+		pane_by_id[p.pane] = p
+	end
+
+	local cur_host_id: number? = nil
+	local host_panes: { [number]: boolean }? = nil
+	local ok_h, cur_host = pcall(function() return cx.hosts:current() end)
+	if ok_h and type(cur_host) == "table" and type(cur_host.id) == "number" and type(cur_host.panes) == "table" then
+		local hp: { [number]: boolean } = {}
+		for _, pid in ipairs(cur_host.panes) do
+			hp[pid] = true
+		end
+		local complete = true
+		for _, p in ipairs(panes) do
+			if not hp[p.pane] then
+				complete = false
+				break
+			end
+		end
+		cur_host_id = cur_host.id
+		if complete then
+			host_panes = hp
+		end
+	end
+
+	local local_snapshot: { [string]: any } = {}
+	local bg_agents: { [string]: any } = {}
+	local exited_panes: { [string]: boolean } = {}
+
 	local ok_a, agents = pcall(function() return cx.agents:list() end)
 	if ok_a and type(agents) == "table" then
 		for _, a in ipairs(agents) do
-			if a.state ~= "exited" then
-				local pinfo = cx.session:pane(a.pane)
-				snapshot[tostring(a.pane)] = {
+			local key = tostring(a.pane)
+			if a.state == "exited" then
+				exited_panes[key] = true
+			else
+				local pinfo = pane_by_id[a.pane]
+				local raw_cwd = (type(a.cwd) == "string" and a.cwd ~= "") and a.cwd or (pinfo and pinfo.cwd or "")
+				local entry = {
 					pane = a.pane,
-					cwd = normalize_path(a.cwd),
+					cwd = normalize_path(raw_cwd),
 					program = (pinfo and pinfo.program) or "",
 					command = type(a.command) == "string" and a.command or "",
 					title = (pinfo and pinfo.title) or "",
 					state = a.state or "idle",
+					win = pinfo and scope_id or "__agent__",
+					host = cur_host_id,
 				}
+				if pinfo then
+					local_snapshot[key] = entry
+				else
+					bg_agents[key] = entry
+				end
 			end
 		end
 	end
 
-	for _, p in ipairs(cx.session:panes()) do
+	for _, p in ipairs(panes) do
 		local key = tostring(p.pane)
 		local is_exec_pane = p.kind == "terminal" or p.kind == "agent"
-		if not snapshot[key] and is_exec_pane and not p.exited then
+		if not local_snapshot[key] and not exited_panes[key] and is_exec_pane and not p.exited then
 			local running_line = type(p.running) == "table" and type(p.running.line) == "string" and p.running.line or ""
 			local ag = running_line ~= "" and program_to_agent(p.program, running_line) or nil
 			if not ag and p.kind == "agent" then
 				ag = program_to_agent(p.program, nil)
 			end
 			if ag then
-				snapshot[key] = {
+				local_snapshot[key] = {
 					pane = p.pane,
 					cwd = normalize_path(p.cwd),
 					program = p.program or ag,
 					command = running_line,
 					title = p.title or "",
 					state = p.busy and "working" or "idle",
+					win = scope_id,
+					host = cur_host_id,
 				}
 			end
 		end
 	end
 
-	local encoded = tern.json.encode(snapshot)
-	reload_caches()
-	cached_live = snapshot
-	if encoded ~= cached_live_json then
-		cached_live_json = encoded
-		pcall(tern.kv.set, "live_agents", snapshot)
+	local existing = kv_table("live_agents")
+	local merged: { [string]: any } = {}
+	for k, entry in pairs(existing) do
+		if type(entry) == "table"
+			and type(entry.win) == "string"
+			and entry.win ~= scope_id
+			and entry.win ~= "__agent__"
+			and not exited_panes[k]
+		then
+			local dead_on_host = host_panes ~= nil
+				and cur_host_id ~= nil
+				and entry.host == cur_host_id
+				and type(entry.pane) == "number"
+				and not host_panes[entry.pane]
+			if not dead_on_host then
+				merged[k] = entry
+			end
+		end
+	end
+	for k, entry in pairs(bg_agents) do
+		if merged[k] == nil and local_snapshot[k] == nil then
+			merged[k] = entry
+		end
+	end
+	for k, entry in pairs(local_snapshot) do
+		merged[k] = entry
+	end
+
+	local sig = live_snapshot_signature(merged)
+	local existing_sig = live_snapshot_signature(existing)
+	local live_pane_added = false
+	for k in pairs(merged) do
+		if existing[k] == nil then
+			live_pane_added = true
+			break
+		end
+	end
+	cached_live = merged
+	if sig ~= existing_sig then
+		pcall(tern.kv.set, "live_agents", merged)
+	end
+	if sig ~= cached_live_sig then
+		cached_live_sig = sig
 		tern.chrome.refresh()
 		notify_manager_blocks(cx, "live-sync")
+		if live_pane_added then
+			schedule_recent_refresh(2500)
+		end
 	end
 end
 
 local function schedule_live_sync()
+	if unloaded then return end
+	local now = tern.now()
+	if sync_timer and sync_first_at and (now - sync_first_at) >= 1000 then
+		return
+	end
 	if sync_timer then
-		sync_timer:cancel()
+		pcall(function() sync_timer:cancel() end)
 		sync_timer = nil
+	end
+	if not sync_first_at then
+		sync_first_at = now
 	end
 	sync_timer = tern.timer(250, function(cx)
 		sync_timer = nil
-		if cx then
-			sync_live_agents_now(cx)
-		end
+		sync_first_at = nil
+		if unloaded or not cx then return end
+		sync_live_agents_now(cx)
+	end)
+end
+
+local function schedule_followup_live_sync()
+	if unloaded then return end
+	if followup_live_timer then
+		pcall(function() followup_live_timer:cancel() end)
+		followup_live_timer = nil
+	end
+	followup_live_timer = tern.timer(1500, function(cx)
+		followup_live_timer = nil
+		if unloaded or not cx then return end
+		sync_live_agents_now(cx)
 	end)
 end
 
 local function open_quick_resume_picker(cx: WindowCx, rows: { any })
 	reload_caches()
-	local live_map = compute_live_map(rows)
+	local visible_rows = visible_rows_of(rows)
+	local live_map = compute_live_map(visible_rows)
 	local items: { PickItem } = {}
 	local live_items: { PickItem } = {}
 	local recent_items: { PickItem } = {}
 
-	for _, s in ipairs(rows) do
+	for _, s in ipairs(visible_rows) do
 		local title = display_title_of(s)
 		local folder = short_cwd(s.cwd)
 		local ago = format_ago(s.time)
@@ -622,18 +936,18 @@ local function quick_resume(cx: WindowCx)
 		return
 	end
 	cx:toast("info", "Scanning agent sessions…")
-	recent_scan_running = true
-	scan_recent_stream(RECENT_CACHE_MAX, nil, function(rows, err, cx2)
-		recent_scan_running = false
-		local use_cx = cx2 or cx
-		if err or not rows then
-			use_cx:toast("error", "Session scan failed", err or "unknown error")
-			return
-		end
-		local top = persist_recent(rows)
-		tern.chrome.refresh()
-		open_quick_resume_picker(use_cx, top)
-	end)
+	request_recent_scan({
+		force = true,
+		on_done = function(rows, err, cx2)
+			if unloaded then return end
+			local use_cx = cx2 or cx
+			if err or not rows then
+				use_cx:toast("error", "Session scan failed", err or "unknown error")
+				return
+			end
+			open_quick_resume_picker(use_cx, rows)
+		end,
+	})
 end
 
 local function decode_link_payload(url: string): (string, any)
@@ -773,19 +1087,26 @@ tern.command({
 })
 
 tern.on("window_start", function(cx)
+	window_started = true
+	if reload_timer then
+		pcall(function() reload_timer:cancel() end)
+		reload_timer = nil
+	end
 	reload_caches()
 	sync_live_agents_now(cx)
 	tern.chrome.refresh()
 	if not cache_is_fresh() then
-		schedule_recent_refresh()
+		schedule_recent_refresh(500)
 	end
 end)
 
--- window_start does not rerun after a plugin reload; refresh the window-side views once.
-tern.timer(1200, function(cx)
+-- window_start does not rerun after a plugin reload; refresh once if it never fired.
+reload_timer = tern.timer(1200, function(cx)
+	reload_timer = nil
+	if unloaded or window_started then return end
 	reload_caches()
 	if not cache_is_fresh() then
-		schedule_recent_refresh()
+		schedule_recent_refresh(500)
 	end
 	if cx then
 		sync_live_agents_now(cx)
@@ -794,42 +1115,68 @@ tern.timer(1200, function(cx)
 end)
 
 tern.on("unload", function()
-	for pid, child in pairs(active_scan_children) do
+	unloaded = true
+	for pid, active in pairs(active_scan_children) do
+		if active.timer then
+			pcall(function() active.timer:cancel() end)
+		end
 		pcall(function()
-			child:kill("terminate")
+			active.child:kill("terminate")
 		end)
 		active_scan_children[pid] = nil
 	end
-	recent_scan_running = false
-	if recent_refresh_timer then
-		pcall(function()
-			recent_refresh_timer:cancel()
-		end)
-		recent_refresh_timer = nil
+	scan_coord.running = false
+	scan_coord.dirty = false
+	scan_coord.waiters = {}
+	if scan_coord.retry_timer then
+		pcall(function() scan_coord.retry_timer:cancel() end)
+		scan_coord.retry_timer = nil
 	end
 	if sync_timer then
-		pcall(function()
-			sync_timer:cancel()
-		end)
+		pcall(function() sync_timer:cancel() end)
 		sync_timer = nil
+	end
+	sync_first_at = nil
+	if followup_live_timer then
+		pcall(function() followup_live_timer:cancel() end)
+		followup_live_timer = nil
+	end
+	if reload_timer then
+		pcall(function() reload_timer:cancel() end)
+		reload_timer = nil
 	end
 end)
 
-tern.on("agent_state", function(_ev, _cx)
+tern.on("agent_state", function(_ev: AgentStateEvent, _cx: WindowCx)
 	schedule_live_sync()
 end)
 
-tern.on("agent_finished", function(_ev, _cx)
+tern.on("agent_finished", function(_ev: AgentFinishedEvent, _cx: WindowCx)
 	schedule_live_sync()
-	schedule_recent_refresh()
+	schedule_recent_refresh(1500)
 end)
 
-tern.on("pane_created", function(_ev, _cx)
+tern.on("pane_created", function(_ev: PaneLifecycleEvent, _cx: WindowCx)
 	schedule_live_sync()
+	schedule_followup_live_sync()
 end)
 
-tern.on("pane_closed", function(_ev, _cx)
+tern.on("pane_closed", function(_ev: PaneLifecycleEvent, _cx: WindowCx)
 	schedule_live_sync()
+	schedule_recent_refresh(1800)
+end)
+
+tern.on("command_started", function(ev: CommandStartedEvent, _cx: WindowCx)
+	if type(ev) == "table" and program_to_agent(nil, ev.line) then
+		schedule_live_sync()
+	end
+end)
+
+tern.on("command_finished", function(ev: CommandFinishedEvent, _cx: WindowCx)
+	if type(ev) == "table" and program_to_agent(nil, ev.line) then
+		schedule_live_sync()
+		schedule_recent_refresh(1500)
+	end
 end)
 
 tern.on("focus", function(ev, cx)
@@ -839,7 +1186,7 @@ tern.on("focus", function(ev, cx)
 			reload_caches()
 			tern.chrome.refresh()
 		elseif info.cwd and info.cwd ~= "" then
-			pcall(tern.kv.set, "focused_cwd", normalize_path(info.cwd))
+			last_focused_cwd = normalize_path(info.cwd)
 		end
 	end
 end)
@@ -850,16 +1197,27 @@ tern.chrome.widget("recent", {
 	icon = "history",
 	styles = { "text" },
 	render = function(_pane)
-		reload_caches()
-		local active = 0
-		for _ in pairs(cached_live) do active += 1 end
-		local total = #cached_recent
-		local live_map = compute_live_map(cached_recent)
+		if last_kv_reload_ms == 0 or (tern.now() - last_kv_reload_ms) >= 5000 then
+			reload_caches()
+		end
+		local active_panes = 0
+		for _, info in pairs(cached_live) do
+			if type(info) == "table" and type(info.pane) == "number" then
+				active_panes += 1
+			end
+		end
+
+		local visible_recent = visible_rows_of(cached_recent)
+		local total = #visible_recent
+		local live_map = compute_live_map(visible_recent)
+		local matched_live = 0
+		for _ in pairs(live_map) do matched_live += 1 end
+		local active = matched_live > 0 and matched_live or active_panes
 
 		local card: { WidgetCardRow } = {}
 		local limit = math.min(total, 6)
 		for i = 1, limit do
-			local s = cached_recent[i]
+			local s = visible_recent[i]
 			local k = key_of(s)
 			local live_pane = live_map[k]
 			local ago = format_ago(s.time)
@@ -914,7 +1272,7 @@ tern.on("widget_action", function(ev, cx)
 		return true
 	end
 	if ev.act == "focus" then
-		local live_pane = compute_live_map(cached_recent)[key_of(s)]
+		local live_pane = compute_live_map(visible_rows_of(cached_recent))[key_of(s)]
 		if live_pane then
 			focus_pane(cx, live_pane)
 		else
@@ -946,6 +1304,10 @@ end
 
 tern.carly.context(function(_cx)
 	reload_caches()
+	local visible_count = 0
+	for _, s in ipairs(cached_recent) do
+		if not is_hidden(s) then visible_count += 1 end
+	end
 	local active_names = {}
 	for _, info in pairs(cached_live) do
 		if type(info) == "table" then
@@ -954,7 +1316,7 @@ tern.carly.context(function(_cx)
 			active_names[#active_names + 1] = dir ~= "" and (ag .. "@" .. dir) or ag
 		end
 	end
-	local msg = "Agent Sessions: " .. tostring(#cached_recent) .. " cached recent sessions"
+	local msg = "Agent Sessions: " .. tostring(visible_count) .. " cached recent sessions"
 	if #active_names > 0 then
 		msg ..= "; " .. tostring(#active_names) .. " live (" .. table.concat(active_names, ", ") .. ")"
 	end
@@ -971,27 +1333,60 @@ tern.carly.export("recent", {
 }, function(limit, _cx, call)
 	local n = (type(limit) == "number" and limit > 0) and math.min(math.floor(limit), 100) or 20
 	reload_caches()
-	if #cached_recent > 0 and n <= #cached_recent and cache_is_fresh() then
+	local vis_cached = visible_rows_of(cached_recent)
+	if #cached_recent > 0 and cache_is_fresh() and (n <= #vis_cached or #cached_recent < RECENT_CACHE_MAX) then
 		local out = {}
-		for i = 1, math.min(n, #cached_recent) do
-			out[i] = enrich_session(cached_recent[i])
+		for i = 1, math.min(n, #vis_cached) do
+			out[i] = enrich_session(vis_cached[i])
 		end
 		return tern.json.array(out)
 	end
-	scan_recent_stream(n, nil, function(rows, err, _cx)
-		if call.cancelled then return end
-		if err or not rows then
-			call:fail("scan failed: " .. (err or "unknown error"))
-			return
-		end
-		reload_caches()
-		local out = {}
-		for i = 1, math.min(n, #rows) do
-			out[i] = enrich_session(rows[i])
-		end
-		call:reply(tern.json.array(out))
-	end)
-	return call:wait(30000)
+	if n <= RECENT_CACHE_MAX then
+		request_recent_scan({
+			force = true,
+			on_done = function(rows, err, _cx2)
+				if call.cancelled then return end
+				if err or not rows then
+					call:fail("scan failed: " .. (err or "unknown error"))
+					return
+				end
+				reload_caches()
+				local out = {}
+				for _, s in ipairs(rows) do
+					if not is_hidden(s) then
+						out[#out + 1] = enrich_session(s)
+						if #out >= n then break end
+					end
+				end
+				call:reply(tern.json.array(out))
+			end,
+		})
+		return call:wait(30000)
+	end
+	local child: Child? = nil
+	child = scan_recent_stream(
+		n,
+		function(s) return not is_hidden(s) end,
+		function(rows, err, _cx2)
+			if call.cancelled then return end
+			if err or not rows then
+				call:fail("scan failed: " .. (err or "unknown error"))
+				return
+			end
+			reload_caches()
+			local out = {}
+			for i = 1, math.min(n, #rows) do
+				out[i] = enrich_session(rows[i])
+			end
+			call:reply(tern.json.array(out))
+		end,
+		function() return call.cancelled end
+	)
+	local wait = call:wait(30000)
+	if call.cancelled and child then
+		pcall(function() child:kill("terminate") end)
+	end
+	return wait
 end)
 
 tern.carly.export("search", {
@@ -1000,36 +1395,57 @@ tern.carly.export("search", {
 }, function(query, agent, _cx, call)
 	local q = trim(type(query) == "string" and query or ""):lower()
 	local ag = (type(agent) == "string" and trim(agent) ~= "") and trim(agent):lower() or nil
+	local words: { string } = {}
+	if q ~= "" then
+		for word in q:gmatch("%S+") do
+			words[#words + 1] = word
+		end
+	end
 	reload_caches()
 	local function matches(s: any): boolean
+		if is_hidden(s) then
+			return false
+		end
 		if ag and (s.agent or ""):lower() ~= ag then
 			return false
 		end
-		if q == "" then
+		if #words == 0 then
 			return true
 		end
-		local en = enrich_session(s)
-		local hay = ((en.alias or "") .. " " .. en.title .. " " .. en.cwd .. " " .. en.agent .. " " .. table.concat(en.tags, " ")):lower()
-		for word in q:gmatch("%S+") do
+		local entry = cached_aliases_tags[key_of(s)]
+		local alias = (type(entry) == "table" and type(entry.alias) == "string") and entry.alias or ""
+		local tags = (type(entry) == "table" and type(entry.tags) == "table") and entry.tags or {}
+		local hay = (alias .. " " .. (s.title or "") .. " " .. (s.cwd or "") .. " " .. (s.agent or "") .. " " .. table.concat(tags, " ")):lower()
+		for _, word in ipairs(words) do
 			if not hay:find(word, 1, true) then
 				return false
 			end
 		end
 		return true
 	end
-	scan_recent_stream(40, matches, function(rows, err, _cx)
-		if call.cancelled then return end
-		if err or not rows then
-			call:fail("scan failed: " .. (err or "unknown error"))
-			return
-		end
-		local out = {}
-		for _, s in ipairs(rows) do
-			out[#out + 1] = enrich_session(s)
-		end
-		call:reply(tern.json.array(out))
-	end)
-	return call:wait(30000)
+	local child: Child? = nil
+	child = scan_recent_stream(
+		40,
+		matches,
+		function(rows, err, _cx2)
+			if call.cancelled then return end
+			if err or not rows then
+				call:fail("scan failed: " .. (err or "unknown error"))
+				return
+			end
+			local out = {}
+			for _, s in ipairs(rows) do
+				out[#out + 1] = enrich_session(s)
+			end
+			call:reply(tern.json.array(out))
+		end,
+		function() return call.cancelled end
+	)
+	local wait = call:wait(30000)
+	if call.cancelled and child then
+		pcall(function() child:kill("terminate") end)
+	end
+	return wait
 end)
 
 tern.carly.export("transcript", {

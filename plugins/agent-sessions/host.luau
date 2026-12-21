@@ -608,6 +608,7 @@ local function start_scan(state: any, cx: BlockCx)
 			if not live_keys[k] then state.selected[k] = nil end
 		end
 		persist_recent_cache(incoming)
+		pcall(tern.chrome.refresh)
 		ensure_transcript(state, cx)
 		pcall(function() cx:render() end)
 	end
@@ -886,6 +887,7 @@ local function execute_delete(state: any, cx: BlockCx)
 						pcall(tern.kv.set, "recent_sessions", tern.json.array(kept_recent))
 						pcall(tern.kv.set, "recent_at", os.time())
 					end
+					pcall(tern.chrome.refresh)
 				end
 
 				if not alive then return end
@@ -1992,6 +1994,32 @@ local block_def: BlockDef<any> = {
 			sync_kv_into_state(state)
 			ensure_transcript(state, cx)
 			return
+		elseif act == "recent-sync" then
+			sync_kv_into_state(state)
+			local ok_r, recent = pcall(tern.kv.get, "recent_sessions")
+			if ok_r and type(recent) == "table" and #recent > 0 and not state.scanning then
+				local idx_by_key: { [string]: number } = {}
+				for i, r in ipairs(state.rows) do
+					idx_by_key[key_of(r)] = i
+				end
+				for _, r in ipairs(recent) do
+					if type(r) == "table" and r.agent and r.id then
+						local k = key_of(r)
+						local idx = idx_by_key[k]
+						if idx then
+							state.rows[idx] = r
+						else
+							state.rows[#state.rows + 1] = r
+							idx_by_key[k] = #state.rows
+						end
+					end
+				end
+				table.sort(state.rows, function(a, b) return (a.time or 0) > (b.time or 0) end)
+				if state.sel_key == nil then
+					ensure_transcript(state, cx)
+				end
+			end
+			return
 		elseif act == "clear" then
 			state.query = ""
 			state.query_cursor = 0
@@ -2021,6 +2049,7 @@ local block_def: BlockDef<any> = {
 		elseif act == "toggle-bypass" then
 			state.prefs.bypass_permissions = not state.prefs.bypass_permissions
 			persist_prefs(state)
+			pcall(tern.chrome.refresh)
 			cx:toast(
 				"info",
 				state.prefs.bypass_permissions and "Bypass permissions enabled" or "Safe resume enabled",
@@ -2134,6 +2163,7 @@ local block_def: BlockDef<any> = {
 			fresh_hidden[k] = true
 			state.hidden = fresh_hidden
 			persist_hidden(state)
+			pcall(tern.chrome.refresh)
 			ensure_transcript(state, cx)
 			cx:toast("info", "Session hidden", short_title(label_of(state, s)))
 		elseif act == "unhide" then
@@ -2141,6 +2171,7 @@ local block_def: BlockDef<any> = {
 			fresh_hidden[k] = nil
 			state.hidden = fresh_hidden
 			persist_hidden(state)
+			pcall(tern.chrome.refresh)
 			ensure_transcript(state, cx)
 			cx:toast("info", "Session restored", short_title(label_of(state, s)))
 		elseif act == "ask-delete" then
