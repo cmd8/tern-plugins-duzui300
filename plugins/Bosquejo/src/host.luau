@@ -15,6 +15,7 @@ local PICK_MAX_DIRS = 200
 local SCAN_TIMEOUT_MS = 30000
 local FILEOP_TIMEOUT_MS = 15000
 local PREVIEW_CACHE_CAP = 32
+local ROOT_CACHE_CAP = 8
 local PREVIEW_DEBOUNCE_MS = 120
 local NARROW_DRAWER_DELAY_MS = 160
 local FOCUS_COOLDOWN_MS = 1500
@@ -238,6 +239,13 @@ type Snapshot = {
 	nodes: { [string]: DirNode },
 }
 
+type CachedRootEntry = {
+	root: string,
+	show_hidden: boolean,
+	snapshot: Snapshot,
+	snapshot_sig: string,
+}
+
 type DiffMark = {
 	line: number,
 	tone: string,
@@ -331,6 +339,30 @@ local function same_root(a: string?, b: string?): boolean
 		return na:lower() == nb:lower()
 	end
 	return na == nb
+end
+
+local function relative_subpath(root: string, target_dir: string): string?
+	local nr = normalize_root(root)
+	local nt = normalize_root(target_dir)
+	if nr == "" or nt == "" then
+		return nil
+	end
+	local cmp_r = if tern.runtime.os == "windows" then nr:lower() else nr
+	local cmp_t = if tern.runtime.os == "windows" then nt:lower() else nt
+	if cmp_r == cmp_t then
+		return ""
+	end
+	if cmp_r:sub(-1) == "/" then
+		if cmp_t:sub(1, #cmp_r) == cmp_r then
+			return nt:sub(#nr + 1)
+		end
+		return nil
+	end
+	local prefix = cmp_r .. "/"
+	if cmp_t:sub(1, #prefix) == prefix then
+		return nt:sub(#nr + 2)
+	end
+	return nil
 end
 
 local function os_path(p: string): string
@@ -1564,6 +1596,84 @@ local function clear_preview_cache(state: any)
 	state.preview_cache_order = {}
 end
 
+local function root_cache_key(root: string, show_hidden: boolean): string
+	local norm = normalize_root(root)
+	if tern.runtime.os == "windows" then
+		norm = norm:lower()
+	end
+	return norm .. "::" .. (show_hidden and "1" or "0")
+end
+
+local function cache_put_root(state: any, root: string, show_hidden: boolean, snap: Snapshot, sig: string)
+	local norm = normalize_root(root)
+	if norm == "" then
+		return
+	end
+	if not state.root_cache then
+		state.root_cache = {}
+	end
+	if not state.root_cache_order then
+		state.root_cache_order = {}
+	end
+	local key = root_cache_key(norm, show_hidden)
+	state.root_cache[key] = {
+		root = norm,
+		show_hidden = show_hidden == true,
+		snapshot = snap,
+		snapshot_sig = sig,
+	}
+	local order = state.root_cache_order
+	cache_touch_order(order, key)
+	while #order > ROOT_CACHE_CAP do
+		local oldest = table.remove(order, 1)
+		if oldest then
+			state.root_cache[oldest] = nil
+		end
+	end
+end
+
+local function cache_get_root(state: any, root: string, show_hidden: boolean): CachedRootEntry?
+	local cache = state.root_cache
+	if not cache then
+		return nil
+	end
+	local norm = normalize_root(root)
+	if norm == "" then
+		return nil
+	end
+	local key = root_cache_key(norm, show_hidden)
+	local entry = cache[key]
+	if not entry then
+		return nil
+	end
+	if state.root_cache_order then
+		cache_touch_order(state.root_cache_order, key)
+	end
+	return entry
+end
+
+local function cache_delete_root(state: any, root: string, show_hidden: boolean)
+	local cache = state.root_cache
+	if not cache then
+		return
+	end
+	local norm = normalize_root(root)
+	if norm == "" then
+		return
+	end
+	local key = root_cache_key(norm, show_hidden)
+	cache[key] = nil
+	local order = state.root_cache_order
+	if order then
+		for i = #order, 1, -1 do
+			if order[i] == key then
+				table.remove(order, i)
+				break
+			end
+		end
+	end
+end
+
 local function is_wide_layout(state: any, cols_override: number?): boolean
 	if cols_override ~= nil then
 		return cols_override >= WIDE_COLS
@@ -2038,13 +2148,14 @@ local function trigger_scan(state: any, cx: BlockCx, refresh_preview: boolean?, 
 	state.scan_seq += 1
 	local seq = state.scan_seq
 	local root = state.root
+	local scan_hidden = state.show_hidden == true
 
 	if not is_silent then
 		cx:status("working", { msg = "Scanning " .. basename_of(root) .. "…" })
 	end
 
 	local argv: { string } = { "node", DIR .. "/helpers/scan.js", root }
-	if state.show_hidden then
+	if scan_hidden then
 		argv[#argv + 1] = "--hidden"
 	end
 
@@ -2091,6 +2202,7 @@ local function trigger_scan(state: any, cx: BlockCx, refresh_preview: boolean?, 
 		end
 
 		local new_sig = snapshot_signature(snap)
+		cache_put_root(state, snap.root ~= "" and snap.root or root, scan_hidden, snap, new_sig)
 		if is_silent and state.snapshot ~= nil and new_sig == state.snapshot_sig then
 			drain_pending()
 			return
@@ -2277,6 +2389,8 @@ local function execute_rename(state: any, cx: BlockCx, rel_path: string, new_nam
 
 			local old_path = type(parsed.oldPath) == "string" and parsed.oldPath or rel_path
 			local new_path = type(parsed.newPath) == "string" and parsed.newPath or rel_path
+			cache_delete_root(state, root, false)
+			cache_delete_root(state, root, true)
 			if same_root(state.root, root) then
 				clear_preview_cache(state)
 				stop_preview(state)
@@ -2357,6 +2471,8 @@ local function execute_delete(state: any, cx: BlockCx)
 			if state.delete_seq == seq and state.modal and state.modal.target_path == target_path then
 				state.modal = nil
 			end
+			cache_delete_root(state, root, false)
+			cache_delete_root(state, root, true)
 			if same_root(state.root, root) then
 				clear_preview_cache(state)
 				local deleted_prefix = target_path .. "/"
@@ -3097,6 +3213,16 @@ local function build_topbar(state: any): Node
 			title = "Rescan directory (r)",
 			actions = { click = "refresh" },
 		}),
+		ui.button("", {
+			key = "pin-btn",
+			icon = "pin",
+			role = "bq.icon-btn",
+			size = "sm",
+			variant = state.pinned and "default" or "quiet",
+			on = state.pinned,
+			title = state.pinned and "Pinned to current folder (click to follow focused pane)" or "Following focused pane in this tab (click to pin)",
+			actions = { click = "toggle-pin" },
+		}),
 		ui.node("menu", {
 			key = "settings-menu",
 			icon = "sliders",
@@ -3235,6 +3361,9 @@ local function build_breadcrumb_bar(state: any, proj: Projection, wide: boolean)
 			keys = { "backspace" },
 			actions = { click = "drill-up" },
 		})
+	end
+	if not state.pinned then
+		right_kids[#right_kids + 1] = ui.badge("Following", "accent")
 	end
 	local sort_badge = sort_indicator_label(state.sort_by or DEFAULT_SORT_BY, state.sort_dir or DEFAULT_SORT_DIR)
 	if sort_badge then
@@ -3895,6 +4024,90 @@ local function move_manual_card(state: any, cx: BlockCx, card_key: string, delta
 	ensure_selection_for_view(state, cx, nil, true)
 end
 
+local function find_node_rel(snap: Snapshot, rel: string): string?
+	if rel == "" then
+		return ""
+	end
+	if snap.nodes[rel] ~= nil then
+		return rel
+	end
+	if tern.runtime.os == "windows" then
+		local target_lower = rel:lower()
+		for k in pairs(snap.nodes) do
+			if k:lower() == target_lower then
+				return k
+			end
+		end
+	end
+	return nil
+end
+
+local function switch_to_root(state: any, cx: BlockCx, target: string, reset_git_only: boolean)
+	if state.snapshot ~= nil then
+		cache_put_root(state, state.root, state.show_hidden, state.snapshot, state.snapshot_sig)
+	end
+	local was_active = state.scan_mode == "active"
+	cancel_pending_drawer(state)
+	if reset_git_only then
+		state.git_only = false
+	end
+	clear_selection(state)
+	clear_preview_cache(state)
+	state.root = target
+	state.drill_path = ""
+	state.query = ""
+	state.search_cursor = 0
+	state.expanded_cards = {}
+	state.expanded_ver = (state.expanded_ver or 0) + 1
+	state.card_overrides = {}
+	state.collapse_ver = (state.collapse_ver or 0) + 1
+
+	local cached = cache_get_root(state, target, state.show_hidden)
+	if cached ~= nil then
+		stop_scan(state)
+		if was_active then
+			cx:status(nil)
+		end
+		state.root = cached.root
+		state.snapshot = cached.snapshot
+		state.snapshot_sig = cached.snapshot_sig
+		state.scan_error = nil
+		ensure_selection_for_view(state, cx, nil, true)
+		trigger_scan(state, cx, false, true)
+	else
+		state.snapshot = nil
+		state.snapshot_sig = ""
+		state.last_scan_at = 0
+		trigger_scan(state, cx, false, false)
+	end
+end
+
+local function handle_follow_dir(state: any, cx: BlockCx, raw_dir: string)
+	if state.pinned or state.modal ~= nil then
+		return
+	end
+	local target = normalize_root(raw_dir)
+	if target == "" then
+		return
+	end
+	local rel = relative_subpath(state.root, target)
+	if rel ~= nil and state.snapshot ~= nil then
+		local matched = find_node_rel(state.snapshot, rel)
+		if matched ~= nil then
+			if matched == state.drill_path then
+				return
+			end
+			cancel_pending_drawer(state)
+			set_drill_path(state, matched)
+			ensure_selection_for_view(state, cx, nil, true)
+			return
+		end
+	elseif rel == "" and state.scan_mode == "active" then
+		return
+	end
+	switch_to_root(state, cx, target, false)
+end
+
 local block_def: BlockDef<any> = {
 	font = "sans",
 	features = { "edit" },
@@ -3912,6 +4125,7 @@ local block_def: BlockDef<any> = {
 		local state: any = {
 			root = root,
 			drill_path = (restore_saved and type(saved.drill_path) == "string") and saved.drill_path or "",
+			pinned = if type(saved) == "table" and saved.pinned ~= nil then saved.pinned == true else true,
 			show_hidden = (restore_saved and saved.show_hidden == true) or false,
 			git_only = (restore_saved and saved.git_only == true) or false,
 			compact_cards = type(saved) == "table" and saved.compact_cards == true,
@@ -3946,6 +4160,8 @@ local block_def: BlockDef<any> = {
 			preview_debounce_timer = nil,
 			preview_cache = {},
 			preview_cache_order = {},
+			root_cache = {} :: { [string]: CachedRootEntry },
+			root_cache_order = {} :: { string },
 			snapshot = nil,
 			snapshot_sig = "",
 			scan_mode = "idle",
@@ -4096,6 +4312,7 @@ local block_def: BlockDef<any> = {
 			toggle_compact_mode(state, cx)
 			return true
 		elseif k.name == "r" and no_mod then
+			cache_delete_root(state, state.root, state.show_hidden)
 			clear_preview_cache(state)
 			trigger_scan(state, cx, true)
 			return true
@@ -4208,6 +4425,11 @@ local block_def: BlockDef<any> = {
 				return
 			end
 			trigger_scan(state, cx, false, true)
+			return
+		end
+
+		if act == "follow-dir" then
+			handle_follow_dir(state, cx, val)
 			return
 		end
 
@@ -4333,7 +4555,11 @@ local block_def: BlockDef<any> = {
 			clear_preview_cache(state)
 			trigger_scan(state, cx, true)
 			return
+		elseif act == "toggle-pin" then
+			state.pinned = not state.pinned
+			return
 		elseif act == "refresh" then
+			cache_delete_root(state, state.root, state.show_hidden)
 			clear_preview_cache(state)
 			trigger_scan(state, cx, true)
 			return
@@ -4347,24 +4573,10 @@ local block_def: BlockDef<any> = {
 			}))
 			return
 		elseif act == "set-root" and val ~= "" then
-			cancel_pending_drawer(state)
 			local norm = normalize_root(val)
 			if norm ~= "" then
-				state.git_only = false
-				clear_selection(state)
-				clear_preview_cache(state)
-				state.root = norm
-				state.drill_path = ""
-				state.query = ""
-				state.search_cursor = 0
-				state.expanded_cards = {}
-				state.expanded_ver = (state.expanded_ver or 0) + 1
-				state.card_overrides = {}
-				state.collapse_ver = (state.collapse_ver or 0) + 1
-				state.snapshot = nil
-				state.snapshot_sig = ""
-				state.last_scan_at = 0
-				trigger_scan(state, cx, false)
+				state.pinned = true
+				switch_to_root(state, cx, norm, true)
 			end
 			return
 		elseif act == "open-beside" and val ~= "" then
@@ -4437,6 +4649,7 @@ local block_def: BlockDef<any> = {
 		return {
 			root = state.root,
 			drill_path = state.drill_path,
+			pinned = state.pinned,
 			show_hidden = state.show_hidden,
 			git_only = state.git_only,
 			compact_cards = state.compact_cards,

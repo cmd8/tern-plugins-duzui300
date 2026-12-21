@@ -1,7 +1,7 @@
 schema = 1
 id = "bosquejo"
 name = "Bosquejo"
-version = "0.2.4"
+version = "0.2.5"
 description = "Spatial drill-down directory explorer with nested skeleton cards, Git priority, native instant preview, rename, and double-confirmed delete."
 icon = "layers"
 host = "src/host.luau"

@@ -6,6 +6,7 @@ local KV_APPEARANCE_KEY = "appearance"
 local DEFAULT_BG_STYLE = "theme"
 local DEFAULT_DRAWER_STYLE = "solid"
 local AUTO_REFRESH_DEBOUNCE_MS = 350
+local FOLLOW_DEBOUNCE_MS = 150
 
 type StyleOption = {
 	id: string,
@@ -23,6 +24,11 @@ type PendingRefresh = {
 	all: boolean,
 	panes: { [number]: boolean },
 	reason: string,
+}
+
+type PendingFollow = {
+	tab: number,
+	dir: string,
 }
 
 local BG_STYLES: { StyleOption } = {
@@ -208,6 +214,23 @@ local function is_local_host(cx: WindowCx, host_name: string?): boolean
 	return false
 end
 
+local function resolve_pane_dir(info: PaneInfo?): string
+	if info == nil then
+		return ""
+	end
+	if type(info.cwd) == "string" and trim(info.cwd) ~= "" then
+		return trim(info.cwd)
+	end
+	if type(info.path) == "string" and trim(info.path) ~= "" then
+		local clean_path = trim(info.path)
+		if info.kind == "files" then
+			return clean_path
+		end
+		return dirname(clean_path)
+	end
+	return ""
+end
+
 local function resolve_cwd(cx: WindowCx): string
 	local focused_id = cx.session:focused()
 	if focused_id then
@@ -261,6 +284,8 @@ end
 
 local refresh_timer: TimerHandle? = nil
 local pending_refresh: PendingRefresh? = nil
+local follow_timer: TimerHandle? = nil
+local pending_follow: PendingFollow? = nil
 
 local function cancel_refresh_timer()
 	if refresh_timer ~= nil then
@@ -270,6 +295,38 @@ local function cancel_refresh_timer()
 			handle:cancel()
 		end)
 	end
+end
+
+local function cancel_follow_timer()
+	if follow_timer ~= nil then
+		local handle = follow_timer
+		follow_timer = nil
+		pcall(function()
+			handle:cancel()
+		end)
+	end
+end
+
+local function schedule_follow(tab_id: number, dir: string)
+	local clean = trim(dir)
+	if clean == "" then
+		return
+	end
+	cancel_follow_timer()
+	pending_follow = { tab = tab_id, dir = clean }
+	follow_timer = tern.timer(FOLLOW_DEBOUNCE_MS, function(cx: WindowCx?)
+		follow_timer = nil
+		local req = pending_follow
+		pending_follow = nil
+		if req == nil or cx == nil then
+			return
+		end
+		for _, p in ipairs(cx.session:panes()) do
+			if p.block == KIND and p.tab == req.tab and not p.parked then
+				send_block_action(cx, p.pane, "follow-dir", req.dir)
+			end
+		end
+	end)
 end
 
 local function schedule_auto_refresh(target_pane: number?, reason: string)
@@ -620,12 +677,39 @@ tern.on("focus", function(ev: FocusEvent, cx: WindowCx)
 		return
 	end
 	local info = cx.session:pane(ev.pane)
-	if info and info.block == KIND then
+	if info == nil then
+		return
+	end
+	if info.block == KIND then
 		schedule_auto_refresh(ev.pane, "focus")
+	elseif type(ev.tab) == "number" then
+		local dir = resolve_pane_dir(info)
+		if dir ~= "" then
+			schedule_follow(ev.tab, dir)
+		end
+	end
+end)
+
+tern.on("cwd", function(ev: CwdEvent, cx: WindowCx)
+	if ev == nil or type(ev.pane) ~= "number" then
+		return
+	end
+	local info = cx.session:pane(ev.pane)
+	if info == nil or info.focused ~= true or info.block == KIND or type(info.tab) ~= "number" then
+		return
+	end
+	local dir = trim(ev.path)
+	if dir == "" then
+		dir = resolve_pane_dir(info)
+	end
+	if dir ~= "" then
+		schedule_follow(info.tab, dir)
 	end
 end)
 
 tern.on("unload", function(_cx: any)
 	cancel_refresh_timer()
 	pending_refresh = nil
+	cancel_follow_timer()
+	pending_follow = nil
 end)
