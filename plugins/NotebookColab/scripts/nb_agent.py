@@ -35,7 +35,7 @@ def _load_colab_bridge() -> Any:
 colab_bridge = _load_colab_bridge()
 
 SERVER_NAME = "notebook-colab"
-SERVER_VERSION = "0.2.0"
+SERVER_VERSION = "0.3.0"
 DEFAULT_MCP_PROTOCOL_VERSION = "2024-11-05"
 
 MAX_IMAGE_BYTES = 16 * 1024 * 1024
@@ -142,10 +142,15 @@ def _coerce_text(value: Any) -> str:
     return str(value)
 
 
+def _normalize_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def split_source_lines(text: str) -> list[str]:
-    if not text:
+    normalized = _normalize_newlines(text)
+    if not normalized:
         return []
-    parts = text.split("\n")
+    parts = normalized.split("\n")
     lines = [part + "\n" for part in parts[:-1]]
     if parts[-1]:
         lines.append(parts[-1])
@@ -153,9 +158,10 @@ def split_source_lines(text: str) -> list[str]:
 
 
 def format_source_like(new_text: str, existing_source: Any) -> str | list[str]:
+    normalized = _normalize_newlines(new_text)
     if isinstance(existing_source, str):
-        return new_text
-    return split_source_lines(new_text)
+        return normalized
+    return split_source_lines(normalized)
 
 
 def validate_session_name(session: Any) -> str:
@@ -486,9 +492,10 @@ def op_edit_cell(
 ) -> dict[str, Any]:
     if not isinstance(source, str):
         raise ValueError("source must be a string.")
+    normalized_source = _normalize_newlines(source)
     nb_path, doc = load_notebook(notebook)
     idx0, target = resolve_cell(doc["cells"], cell)
-    target["source"] = format_source_like(source, target.get("source"))
+    target["source"] = format_source_like(normalized_source, target.get("source"))
     if clear_outputs and target.get("cell_type") == "code":
         target["outputs"] = []
         target["execution_count"] = None
@@ -499,7 +506,62 @@ def op_edit_cell(
         "index": idx0 + 1,
         "id": target.get("id"),
         "cell_type": str(target.get("cell_type") or "code"),
-        "source_len": len(source),
+        "source_len": len(normalized_source),
+    }
+
+
+def op_patch_cell(
+    notebook: str | Path,
+    cell: Any,
+    old_text: str,
+    new_text: str,
+    replace_all: bool = False,
+    clear_outputs: bool = False,
+) -> dict[str, Any]:
+    if not isinstance(old_text, str):
+        raise ValueError("old_text must be a string.")
+    if not isinstance(new_text, str):
+        raise ValueError("new_text must be a string.")
+    norm_old = _normalize_newlines(old_text)
+    norm_new = _normalize_newlines(new_text)
+    if norm_old == "":
+        raise ValueError("old_text must be non-empty.")
+    if not isinstance(replace_all, bool):
+        raise ValueError("replace_all must be a boolean.")
+    if not isinstance(clear_outputs, bool):
+        raise ValueError("clear_outputs must be a boolean.")
+
+    nb_path, doc = load_notebook(notebook)
+    idx0, target = resolve_cell(doc["cells"], cell)
+    current_source = _normalize_newlines(_coerce_text(target.get("source")))
+    count = current_source.count(norm_old)
+    if count == 0:
+        raise ValueError("old_text not found in target cell.")
+    if count > 1 and not replace_all:
+        raise ValueError(
+            f"old_text matched {count} times; pass replace_all=true or include more surrounding context."
+        )
+
+    if replace_all:
+        updated_source = current_source.replace(norm_old, norm_new)
+        replacements = count
+    else:
+        updated_source = current_source.replace(norm_old, norm_new, 1)
+        replacements = 1
+
+    target["source"] = format_source_like(updated_source, target.get("source"))
+    if clear_outputs and target.get("cell_type") == "code":
+        target["outputs"] = []
+        target["execution_count"] = None
+    atomic_write_notebook(nb_path, doc)
+    return {
+        "ok": True,
+        "notebook": str(nb_path),
+        "index": idx0 + 1,
+        "id": target.get("id"),
+        "cell_type": str(target.get("cell_type") or "code"),
+        "replacements": replacements,
+        "source_len": len(updated_source),
     }
 
 
@@ -1126,6 +1188,22 @@ MCP_TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "notebook_patch_cell",
+        "description": "Atomically replace an exact substring within a cell's source in a .ipynb file while preserving nbformat fidelity.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "notebook": {"type": "string", "description": "Path to the .ipynb file."},
+                "cell": _CELL_SELECTOR_SCHEMA,
+                "old_text": {"type": "string", "description": "Exact non-empty substring to replace."},
+                "new_text": {"type": "string", "description": "Replacement text."},
+                "replace_all": {"type": "boolean", "default": False},
+                "clear_outputs": {"type": "boolean", "default": False},
+            },
+            "required": ["notebook", "cell", "old_text", "new_text"],
+        },
+    },
+    {
         "name": "notebook_add_cell",
         "description": "Atomically insert a new code, markdown, or raw cell into a .ipynb file.",
         "inputSchema": {
@@ -1217,6 +1295,14 @@ def _dispatch_mcp_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             notebook=a["notebook"],
             cell=a["cell"],
             source=a["source"],
+            clear_outputs=_expect_bool(a, "clear_outputs", False),
+        ),
+        "notebook_patch_cell": lambda a: op_patch_cell(
+            notebook=a["notebook"],
+            cell=a["cell"],
+            old_text=a["old_text"],
+            new_text=a["new_text"],
+            replace_all=_expect_bool(a, "replace_all", False),
             clear_outputs=_expect_bool(a, "clear_outputs", False),
         ),
         "notebook_add_cell": lambda a: op_add_cell(
@@ -1452,6 +1538,18 @@ def _build_cli_parser() -> _SilentArgParser:
     src_edit.add_argument("--source-file", default=None)
     p_edit.add_argument("--clear-outputs", action="store_true")
 
+    p_patch = sub.add_parser("patch", help="Patch a substring in an existing cell's source atomically.")
+    p_patch.add_argument("--notebook", required=True)
+    p_patch.add_argument("--cell", required=True)
+    old_group = p_patch.add_mutually_exclusive_group(required=True)
+    old_group.add_argument("--old", dest="old_text", default=None)
+    old_group.add_argument("--old-file", dest="old_file", default=None)
+    new_group = p_patch.add_mutually_exclusive_group(required=True)
+    new_group.add_argument("--new", dest="new_text", default=None)
+    new_group.add_argument("--new-file", dest="new_file", default=None)
+    p_patch.add_argument("--replace-all", action="store_true")
+    p_patch.add_argument("--clear-outputs", action="store_true")
+
     p_add = sub.add_parser("add-cell", help="Add a new cell atomically.")
     p_add.add_argument("--notebook", required=True)
     pos_group = p_add.add_mutually_exclusive_group(required=False)
@@ -1483,12 +1581,15 @@ def _build_cli_parser() -> _SilentArgParser:
 
 def _read_source_arg(source: Optional[str], source_file: Optional[str], real_in_bytes: Any) -> str:
     if source is not None:
-        return source
+        return _normalize_newlines(source)
     if source_file == "-":
         raw = real_in_bytes.read()
-        return raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
+        decoded = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
+        return _normalize_newlines(decoded)
     assert source_file is not None
-    return Path(os.path.abspath(os.path.expanduser(source_file))).read_text(encoding="utf-8")
+    return _normalize_newlines(
+        Path(os.path.abspath(os.path.expanduser(source_file))).read_text(encoding="utf-8")
+    )
 
 
 def _write_cli_json(out_stream: Any, payload: dict[str, Any]) -> None:
@@ -1557,6 +1658,19 @@ def main(
                     notebook=args.notebook,
                     cell=args.cell,
                     source=src,
+                    clear_outputs=args.clear_outputs,
+                )
+            elif args.command == "patch":
+                if args.old_file == "-" and args.new_file == "-":
+                    raise ValueError("Cannot read both --old-file and --new-file from stdin ('-').")
+                old_val = _read_source_arg(args.old_text, args.old_file, real_in)
+                new_val = _read_source_arg(args.new_text, args.new_file, real_in)
+                res = op_patch_cell(
+                    notebook=args.notebook,
+                    cell=args.cell,
+                    old_text=old_val,
+                    new_text=new_val,
+                    replace_all=args.replace_all,
                     clear_outputs=args.clear_outputs,
                 )
             elif args.command == "add-cell":

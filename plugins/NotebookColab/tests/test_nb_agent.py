@@ -411,6 +411,160 @@ class EditAddDeleteTest(unittest.TestCase):
         self.assertNotIn(added_after["id"], ids)
 
 
+class PatchCellTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp_dir = Path(self._tmp.name)
+        self.nb_path = write_nb(self.tmp_dir / "patch.ipynb", make_sample_notebook())
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_patch_preserves_wire_shapes_metadata_and_clears_outputs_when_requested(self) -> None:
+        replace_calls: list[tuple[str, str]] = []
+        real_replace = os.replace
+
+        def spy_replace(src: str, dst: str) -> None:
+            self.assertEqual(Path(src).parent, Path(dst).parent)
+            replace_calls.append((src, dst))
+            real_replace(src, dst)
+
+        with mock.patch.object(nb_agent.os, "replace", side_effect=spy_replace):
+            res_lines = nb_agent.op_patch_cell(
+                self.nb_path,
+                cell="code-1",
+                old_text="x = 1",
+                new_text="x = 42",
+                clear_outputs=False,
+            )
+            res_str = nb_agent.op_patch_cell(
+                self.nb_path,
+                cell=3,
+                old_text="y = x + 2",
+                new_text="y = x * 3",
+                clear_outputs=True,
+            )
+
+        self.assertEqual(len(replace_calls), 2)
+        self.assertEqual(
+            res_lines,
+            {
+                "ok": True,
+                "notebook": str(self.nb_path),
+                "index": 2,
+                "id": "code-1",
+                "cell_type": "code",
+                "replacements": 1,
+                "source_len": len("x = 42\nprint(x)"),
+            },
+        )
+        self.assertEqual(res_str["replacements"], 1)
+        self.assertEqual(res_str["index"], 3)
+
+        raw = json.loads(self.nb_path.read_text(encoding="utf-8"))
+        self.assertEqual(raw["custom_top_key"], {"keep": True})
+        self.assertEqual(raw["cells"][1]["source"], ["x = 42\n", "print(x)"])
+        self.assertEqual(raw["cells"][1]["execution_count"], 2)
+        self.assertEqual(len(raw["cells"][1]["outputs"]), 2)
+        self.assertEqual(raw["cells"][2]["source"], "y = x * 3\ny")
+
+        res_clear = nb_agent.op_patch_cell(
+            self.nb_path,
+            cell="code-1",
+            old_text="print(x)",
+            new_text="",
+            clear_outputs=True,
+        )
+        self.assertTrue(res_clear["ok"])
+        raw_after = json.loads(self.nb_path.read_text(encoding="utf-8"))
+        self.assertEqual(raw_after["cells"][1]["source"], ["x = 42\n"])
+        self.assertEqual(raw_after["cells"][1]["outputs"], [])
+        self.assertIsNone(raw_after["cells"][1]["execution_count"])
+
+    def test_patch_validation_errors_and_replace_all(self) -> None:
+        with self.assertRaisesRegex(ValueError, "non-empty"):
+            nb_agent.op_patch_cell(self.nb_path, cell="code-1", old_text="", new_text="z")
+
+        with self.assertRaisesRegex(ValueError, "not found"):
+            nb_agent.op_patch_cell(self.nb_path, cell="code-1", old_text="missing_token", new_text="z")
+
+        with self.assertRaisesRegex(ValueError, "matched 2 times"):
+            nb_agent.op_patch_cell(self.nb_path, cell="code-1", old_text="x", new_text="val")
+
+        res_all = nb_agent.op_patch_cell(
+            self.nb_path,
+            cell="code-1",
+            old_text="x",
+            new_text="val",
+            replace_all=True,
+        )
+        self.assertTrue(res_all["ok"])
+        self.assertEqual(res_all["replacements"], 2)
+        raw = json.loads(self.nb_path.read_text(encoding="utf-8"))
+        self.assertEqual(raw["cells"][1]["source"], ["val = 1\n", "print(val)"])
+
+    def test_patch_crlf_consistency_across_files_stdin_and_cell_source(self) -> None:
+        nb = {
+            "nbformat": 4,
+            "nbformat_minor": 5,
+            "metadata": {},
+            "cells": [
+                {
+                    "id": "c1",
+                    "cell_type": "code",
+                    "metadata": {},
+                    "execution_count": None,
+                    "outputs": [],
+                    "source": ["x = 1\n", "y = 2\n"],
+                }
+            ],
+        }
+        nb_path = write_nb(self.tmp_dir / "lf.ipynb", nb)
+        old_file = self.tmp_dir / "old_crlf.py"
+        old_file.write_bytes(b"x = 1\r\ny = 2\r\n")
+
+        out_file = io.BytesIO()
+        rc_file = nb_agent.main(
+            ["patch", "--notebook", str(nb_path), "--cell", "c1", "--old-file", str(old_file), "--new", "x = 10\ny = 20\n"],
+            proto_in=io.BytesIO(b""),
+            proto_out=out_file,
+        )
+        self.assertEqual(rc_file, 0)
+
+        write_nb(nb_path, nb)
+        out_stdin = io.BytesIO()
+        rc_stdin = nb_agent.main(
+            ["patch", "--notebook", str(nb_path), "--cell", "c1", "--old-file", "-", "--new", "x = 10\ny = 20\n"],
+            proto_in=io.BytesIO(b"x = 1\r\ny = 2\r\n"),
+            proto_out=out_stdin,
+        )
+        self.assertEqual(rc_stdin, 0)
+
+        write_nb(nb_path, nb)
+        out_new_stdin = io.BytesIO()
+        rc_new_stdin = nb_agent.main(
+            ["patch", "--notebook", str(nb_path), "--cell", "c1", "--old", "x = 1\ny = 2\n", "--new-file", "-"],
+            proto_in=io.BytesIO(b"x = 10\r\ny = 20\r\n"),
+            proto_out=out_new_stdin,
+        )
+        self.assertEqual(rc_new_stdin, 0)
+        saved_lf = json.loads(nb_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved_lf["cells"][0]["source"], ["x = 10\n", "y = 20\n"])
+
+        nb_crlf = json.loads(json.dumps(nb))
+        nb_crlf["cells"][0]["source"] = ["x = 1\r\n", "y = 2\r\n"]
+        nb_crlf_path = write_nb(self.tmp_dir / "crlf.ipynb", nb_crlf)
+        out_crlf = io.BytesIO()
+        rc_crlf = nb_agent.main(
+            ["patch", "--notebook", str(nb_crlf_path), "--cell", "c1", "--old-file", str(old_file), "--new", "x = 9\r\n"],
+            proto_in=io.BytesIO(b""),
+            proto_out=out_crlf,
+        )
+        self.assertEqual(rc_crlf, 0)
+        saved_from_crlf = json.loads(nb_crlf_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved_from_crlf["cells"][0]["source"], ["x = 9\n"])
+
+
 class RunExecutionTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -853,7 +1007,7 @@ class McpServerTest(unittest.TestCase):
 
         self.assertEqual(by_id[1]["result"]["protocolVersion"], "2025-03-26")
         self.assertEqual(by_id[1]["result"]["serverInfo"]["name"], "notebook-colab")
-        self.assertEqual(by_id[1]["result"]["serverInfo"]["version"], "0.2.0")
+        self.assertEqual(by_id[1]["result"]["serverInfo"]["version"], "0.3.0")
         self.assertEqual(by_id[2]["result"], {})
 
         tool_names = [t["name"] for t in by_id[3]["result"]["tools"]]
@@ -863,6 +1017,7 @@ class McpServerTest(unittest.TestCase):
                 "notebook_read",
                 "notebook_get_outputs",
                 "notebook_edit_cell",
+                "notebook_patch_cell",
                 "notebook_add_cell",
                 "notebook_delete_cell",
                 "notebook_run",
@@ -956,6 +1111,63 @@ class McpServerTest(unittest.TestCase):
         )
         self.assertFalse(run_res["ok"])
         self.assertIn("boolean", run_res["error"])
+
+        patch_bad_replace = nb_agent._dispatch_mcp_tool(
+            "notebook_patch_cell",
+            {
+                "notebook": str(self.nb_path),
+                "cell": "code-1",
+                "old_text": "x",
+                "new_text": "y",
+                "replace_all": "true",
+            },
+        )
+        self.assertFalse(patch_bad_replace["ok"])
+        self.assertIn("boolean", patch_bad_replace["error"])
+
+        patch_bad_clear = nb_agent._dispatch_mcp_tool(
+            "notebook_patch_cell",
+            {
+                "notebook": str(self.nb_path),
+                "cell": "code-1",
+                "old_text": "x = 1",
+                "new_text": "x = 2",
+                "clear_outputs": "false",
+            },
+        )
+        self.assertFalse(patch_bad_clear["ok"])
+        self.assertIn("boolean", patch_bad_clear["error"])
+
+    def test_mcp_patch_cell_success_and_error(self) -> None:
+        ok_res = nb_agent._dispatch_mcp_tool(
+            "notebook_patch_cell",
+            {
+                "notebook": str(self.nb_path),
+                "cell": "code-1",
+                "old_text": "x",
+                "new_text": "count",
+                "replace_all": True,
+                "clear_outputs": True,
+            },
+        )
+        self.assertTrue(ok_res["ok"])
+        self.assertEqual(ok_res["replacements"], 2)
+        doc = json.loads(self.nb_path.read_text(encoding="utf-8"))
+        self.assertEqual(doc["cells"][1]["source"], ["count = 1\n", "print(count)"])
+        self.assertEqual(doc["cells"][1]["outputs"], [])
+        self.assertIsNone(doc["cells"][1]["execution_count"])
+
+        err_res = nb_agent._dispatch_mcp_tool(
+            "notebook_patch_cell",
+            {
+                "notebook": str(self.nb_path),
+                "cell": "code-1",
+                "old_text": "absent",
+                "new_text": "noop",
+            },
+        )
+        self.assertFalse(err_res["ok"])
+        self.assertIn("not found", err_res["error"])
 
     def test_serve_mcp_exits_cleanly_on_broken_pipe_during_parse_error(self) -> None:
         class BrokenWriteStream:
@@ -1057,6 +1269,77 @@ class CliSubprocessTest(unittest.TestCase):
         self.assertTrue(outs["ok"])
         self.assertEqual(outs["outputs"], [])
 
+    def test_cli_patch_inline_files_replace_all_and_errors(self) -> None:
+        rc, patched = self._run_cli(
+            "patch",
+            "--notebook",
+            str(self.nb_path),
+            "--cell",
+            "code-1",
+            "--old",
+            "x",
+            "--new",
+            "total",
+            "--replace-all",
+            "--clear-outputs",
+        )
+        self.assertEqual(rc, 0)
+        self.assertTrue(patched["ok"])
+        self.assertEqual(patched["replacements"], 2)
+
+        old_f = self.tmp_dir / "old.txt"
+        new_f = self.tmp_dir / "new.txt"
+        old_f.write_text("total = 1", encoding="utf-8")
+        new_f.write_text("total = 99", encoding="utf-8")
+        rc, patched_file = self._run_cli(
+            "patch",
+            "--notebook",
+            str(self.nb_path),
+            "--cell",
+            "code-1",
+            "--old-file",
+            str(old_f),
+            "--new-file",
+            str(new_f),
+        )
+        self.assertEqual(rc, 0)
+        self.assertTrue(patched_file["ok"])
+        self.assertEqual(patched_file["replacements"], 1)
+
+        doc = json.loads(self.nb_path.read_text(encoding="utf-8"))
+        self.assertEqual(doc["cells"][1]["source"], ["total = 99\n", "print(total)"])
+        self.assertEqual(doc["cells"][1]["outputs"], [])
+
+        rc, miss = self._run_cli(
+            "patch",
+            "--notebook",
+            str(self.nb_path),
+            "--cell",
+            "code-1",
+            "--old",
+            "not-there",
+            "--new",
+            "nope",
+        )
+        self.assertEqual(rc, 1)
+        self.assertFalse(miss["ok"])
+        self.assertIn("not found", miss["error"])
+
+        rc, dual_stdin = self._run_cli(
+            "patch",
+            "--notebook",
+            str(self.nb_path),
+            "--cell",
+            "code-1",
+            "--old-file",
+            "-",
+            "--new-file",
+            "-",
+        )
+        self.assertEqual(rc, 1)
+        self.assertFalse(dual_stdin["ok"])
+        self.assertIn("stdin", dual_stdin["error"])
+
     def test_mcp_real_subprocess_pipes_ndjson_and_content_length(self) -> None:
         ndjson_in = b"".join([
             (json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n").encode("utf-8"),
@@ -1071,7 +1354,7 @@ class CliSubprocessTest(unittest.TestCase):
         self.assertEqual(proc_nd.returncode, 0)
         nd_lines = [json.loads(line) for line in proc_nd.stdout.decode("utf-8").splitlines() if line.strip()]
         self.assertEqual([r["id"] for r in nd_lines], [1, 2])
-        self.assertEqual(len(nd_lines[1]["result"]["tools"]), 7)
+        self.assertEqual(len(nd_lines[1]["result"]["tools"]), 8)
 
         cl_in = b"".join([
             encode_content_length({"jsonrpc": "2.0", "id": 3, "method": "ping"}),

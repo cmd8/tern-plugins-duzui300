@@ -13,8 +13,13 @@ type BlockState = {
 	cx: BlockCx,
 	path: string,
 	doc: Notebook.NotebookDoc,
+	base_doc: Notebook.NotebookDoc,
+	pre_agent_doc: Notebook.NotebookDoc?,
+	agent_changes: { [string]: AgentPrompt.AgentChangeKind },
+	agent_changed_list: { AgentPrompt.AgentChangeEntry },
 	disk_hash: string?,
 	disk_conflict_hash: string?,
+	deferred_reload_hash: string?,
 	watch_timer: TimerHandle?,
 	dirty: boolean,
 	read_error: boolean,
@@ -36,6 +41,10 @@ type BlockState = {
 	submitting_done_jobs: { [string]: boolean }?,
 	md_editing: { [string]: boolean },
 	pending_clear: { [string]: boolean },
+	collapsed_outputs: { [string]: boolean },
+	cell_started_at: { [string]: number },
+	cell_duration_ms: { [string]: number },
+	copilot_alive: boolean,
 	blob_cache: { [string]: string },
 	banner: View.BannerState?,
 	last_deleted: { cell: Notebook.Cell, index: number }?,
@@ -55,6 +64,47 @@ local JSON_CODEC: Notebook.JsonCodec = {
 		return v == tern.json.null
 	end,
 }
+
+local function clone_deep(v: any): any
+	if type(v) ~= "table" or v == tern.json.null then
+		return v
+	end
+	local copy: { [any]: any } = {}
+	for k, val in pairs(v :: { [any]: any }) do
+		copy[k] = clone_deep(val)
+	end
+	local mt = getmetatable(v :: any)
+	if mt ~= nil then
+		setmetatable(copy, mt)
+	end
+	return copy
+end
+
+local function clone_doc_snapshot(doc: Notebook.NotebookDoc): Notebook.NotebookDoc
+	local cells: { Notebook.Cell } = {}
+	for i, cell in ipairs(doc.cells) do
+		cells[i] = {
+			id = cell.id,
+			has_disk_id = cell.has_disk_id,
+			cell_type = cell.cell_type,
+			source = cell.source,
+			source_shape = cell.source_shape,
+			metadata = clone_deep(cell.metadata),
+			execution_count = cell.execution_count,
+			outputs = clone_deep(cell.outputs),
+			raw = clone_deep(cell.raw),
+		}
+	end
+	return {
+		nbformat = doc.nbformat,
+		nbformat_minor = doc.nbformat_minor,
+		metadata = clone_deep(doc.metadata),
+		cells = cells,
+		next_exec_count = doc.next_exec_count,
+		next_cell_seq = doc.next_cell_seq,
+		raw = clone_deep(doc.raw),
+	}
+end
 
 local BRIDGE_SCRIPT = ColabCli.join_path(tern.plugin.dir, "scripts/colab_bridge.py")
 local AGENT_SCRIPT = ColabCli.join_path(tern.plugin.dir, "scripts/nb_agent.py")
@@ -356,11 +406,17 @@ local function move_vertical_16(s: string, offset16: number, delta: number): num
 	return math.min(next_start + col, next_end)
 end
 
-local function save_notebook(state: BlockState, notify_success: boolean, force_overwrite: boolean?): boolean
+local function save_notebook(
+	state: BlockState,
+	notify_success: boolean,
+	force_overwrite: boolean?,
+	doc_override: Notebook.NotebookDoc?
+): boolean
 	local overwrite = force_overwrite == true
 	if state.read_error and not overwrite then
 		return false
 	end
+	local doc_to_save = doc_override or state.doc
 	if not overwrite then
 		local conflict_hash: string? = state.disk_conflict_hash
 		if state.disk_hash ~= nil then
@@ -380,7 +436,9 @@ local function save_notebook(state: BlockState, notify_success: boolean, force_o
 				action = "reload_from_disk",
 				action_label = "Reload from Disk",
 			}
-			state.dirty = true
+			if doc_override == nil then
+				state.dirty = true
+			end
 			if not state.stopped then
 				state.cx:render()
 			end
@@ -388,7 +446,7 @@ local function save_notebook(state: BlockState, notify_success: boolean, force_o
 		end
 	end
 	local enc_ok, payload = pcall(function()
-		return tern.json.encode(Notebook.encode(state.doc, JSON_CODEC), true)
+		return tern.json.encode(Notebook.encode(doc_to_save, JSON_CODEC), true)
 	end)
 	if not enc_ok or type(payload) ~= "string" then
 		local msg = "Failed to encode notebook: " .. tostring(payload)
@@ -407,8 +465,10 @@ local function save_notebook(state: BlockState, notify_success: boolean, force_o
 		end
 		return false
 	end
+	state.base_doc = clone_doc_snapshot(doc_to_save)
 	state.disk_hash = tern.sha256(payload)
 	state.disk_conflict_hash = nil
+	state.deferred_reload_hash = nil
 	state.dirty = false
 	state.read_error = false
 	if state.banner ~= nil and state.banner.action == "reload_from_disk" then
@@ -467,6 +527,20 @@ local function clear_cell_exec_tracking(state: BlockState, cell_id: string)
 	state.cell_pending_jobs[cell_id] = nil
 	state.cell_running_job[cell_id] = nil
 	state.pending_clear[cell_id] = nil
+	state.collapsed_outputs[cell_id] = nil
+	state.cell_started_at[cell_id] = nil
+	state.cell_duration_ms[cell_id] = nil
+end
+
+local function clear_agent_provenance(state: BlockState)
+	state.agent_changes = {}
+	state.agent_changed_list = {}
+	state.pre_agent_doc = nil
+end
+
+local function mark_local_mutation(state: BlockState)
+	state.dirty = true
+	state.pre_agent_doc = nil
 end
 
 local function cancel_disk_watch(state: BlockState)
@@ -498,8 +572,29 @@ local function reload_from_disk(state: BlockState, cx: BlockCx, force: boolean):
 	end
 	local hash = tern.sha256(raw)
 	if not force and (hash == state.disk_hash or hash == state.disk_conflict_hash) then
+		if hash == state.disk_hash and state.deferred_reload_hash ~= nil then
+			state.deferred_reload_hash = nil
+			if state.banner ~= nil and state.banner.kind == "info" and state.banner.action == "reload_from_disk" then
+				state.banner = nil
+				cx:render()
+			end
+		end
 		return false
 	end
+	if not force and has_active_run(state) then
+		if state.deferred_reload_hash ~= hash then
+			state.deferred_reload_hash = hash
+			state.banner = {
+				kind = "info",
+				text = "Notebook changed on disk; will merge when running cell finishes.",
+				action = "reload_from_disk",
+				action_label = "Reload now",
+			}
+			cx:render()
+		end
+		return false
+	end
+	state.deferred_reload_hash = nil
 	if string.match(raw, "^%s*$") ~= nil then
 		if force then
 			cx:toast("warning", "Reload failed", "Notebook file is empty.")
@@ -521,38 +616,75 @@ local function reload_from_disk(state: BlockState, cx: BlockCx, force: boolean):
 		return false
 	end
 
-	if not force and (state.dirty or has_active_run(state)) then
-		state.disk_conflict_hash = hash
-		state.banner = {
-			kind = "warn",
-			text = "Notebook changed on disk (unsaved local changes or active run).",
-			action = "reload_from_disk",
-			action_label = "Reload from Disk",
-		}
-		cx:render()
-		return false
+	local next_doc: Notebook.NotebookDoc
+	local next_dirty = false
+	local changed_editor_ids: { [string]: boolean }
+	local next_selected: string?
+	local keep_focus: boolean
+	local show_reload_toast = force
+
+	if force then
+		local reconciled = AgentPrompt.reconcile_reload(
+			state.doc,
+			new_doc,
+			state.selected_cell_id,
+			state.focused_cell_id
+		)
+		next_doc = new_doc
+		changed_editor_ids = reconciled.changed_editor_ids
+		next_selected = reconciled.selected_cell_id
+		keep_focus = reconciled.keep_focus
+		clear_agent_provenance(state)
+	else
+		local res = AgentPrompt.reconcile_three_way(
+			state.base_doc,
+			state.doc,
+			new_doc,
+			state.dirty,
+			state.selected_cell_id,
+			state.focused_cell_id
+		)
+		if res.kind == "conflict" or res.doc == nil then
+			state.disk_conflict_hash = hash
+			state.banner = {
+				kind = "warn",
+				text = "Notebook changed on disk in cells with unsaved local edits.",
+				action = "reload_from_disk",
+				action_label = "Reload from disk",
+			}
+			cx:render()
+			return false
+		end
+
+		if #res.changed_list > 0 then
+			state.pre_agent_doc = clone_doc_snapshot(state.doc)
+			state.agent_changes = res.agent_changes
+			state.agent_changed_list = res.changed_list
+		else
+			show_reload_toast = true
+		end
+		next_doc = res.doc
+		next_dirty = res.local_still_dirty
+		changed_editor_ids = res.changed_editor_ids
+		next_selected = res.selected_cell_id
+		keep_focus = res.keep_focus
 	end
 
-	local reconciled = AgentPrompt.reconcile_reload(
-		state.doc,
-		new_doc,
-		state.selected_cell_id,
-		state.focused_cell_id
-	)
 	local had_read_error = state.read_error
-	state.doc = new_doc
+	state.doc = next_doc
+	state.base_doc = clone_doc_snapshot(new_doc)
 	state.disk_hash = hash
 	state.disk_conflict_hash = nil
-	state.dirty = false
+	state.dirty = next_dirty
 	state.read_error = false
 	state.last_deleted = nil
 
-	for cid in pairs(reconciled.changed_editor_ids) do
+	for cid in pairs(changed_editor_ids) do
 		state.editors[cid] = nil
 	end
 
 	local surviving: { [string]: boolean } = {}
-	for _, cell in ipairs(new_doc.cells) do
+	for _, cell in ipairs(next_doc.cells) do
 		surviving[cell.id] = true
 		local existing_run = state.cell_run_state[cell.id]
 		if existing_run ~= "running" and existing_run ~= "queued" then
@@ -592,17 +724,24 @@ local function reload_from_disk(state: BlockState, cx: BlockCx, force: boolean):
 			state.md_editing[cid] = nil
 		end
 	end
+	for cid in pairs(state.collapsed_outputs) do
+		if not surviving[cid] then
+			state.collapsed_outputs[cid] = nil
+		end
+	end
 
-	if state.focused_cell_id ~= nil and not reconciled.keep_focus then
+	if state.focused_cell_id ~= nil and not keep_focus then
 		blur_editor(state, cx)
 	end
-	state.selected_cell_id = reconciled.selected_cell_id
+	state.selected_cell_id = next_selected
 
 	if state.banner ~= nil and (state.banner.action == "reload_from_disk" or had_read_error) then
 		state.banner = nil
 	end
 	if not state.stopped then
-		cx:toast("info", "Reloaded from disk", ColabCli.basename(state.path))
+		if show_reload_toast then
+			cx:toast("info", "Reloaded from disk", ColabCli.basename(state.path))
+		end
 		cx:render()
 	end
 	return true
@@ -620,6 +759,9 @@ local function schedule_disk_watch(state: BlockState)
 		end
 		if state.stopped then
 			return
+		end
+		if not has_active_run(state) and state.deferred_reload_hash ~= nil then
+			state.deferred_reload_hash = nil
 		end
 		local ok, err = pcall(reload_from_disk, state, state.cx, false)
 		if not ok and tern.log and tern.log.warn then
@@ -755,6 +897,7 @@ local function detach_current_session(state: BlockState)
 	state.fallback_reason = nil
 	state.cell_pending_jobs = {}
 	state.cell_running_job = {}
+	state.cell_started_at = {}
 	for cell_id, st in pairs(state.cell_run_state) do
 		if st == "queued" or st == "running" then
 			state.cell_run_state[cell_id] = "idle"
@@ -830,6 +973,8 @@ local function handle_exec_event(state: BlockState, ev: Executor.ExecEvent)
 		end
 		Notebook.prepare_cell_run(state.doc, cell_id)
 		state.cell_run_state[cell_id] = "running"
+		state.cell_started_at[cell_id] = tern.now()
+		state.cell_duration_ms[cell_id] = nil
 		state.pending_clear[cell_id] = false
 		sync_block_status(state)
 		state.cx:render()
@@ -867,7 +1012,7 @@ local function handle_exec_event(state: BlockState, ev: Executor.ExecEvent)
 		local pending = state.pending_clear[cell_id] == true
 		state.pending_clear[cell_id] = false
 		(Notebook.append_output :: any)(state.doc, cell_id, ev.output, pending, JSON_CODEC)
-		state.dirty = true
+		mark_local_mutation(state)
 		state.cx:render()
 		return
 	end
@@ -882,7 +1027,7 @@ local function handle_exec_event(state: BlockState, ev: Executor.ExecEvent)
 			return
 		end
 		Notebook.update_display(state.doc, cell_id, ev.display_id, ev.data, ev.metadata)
-		state.dirty = true
+		mark_local_mutation(state)
 		state.cx:render()
 		return
 	end
@@ -895,27 +1040,54 @@ local function handle_exec_event(state: BlockState, ev: Executor.ExecEvent)
 		local remaining = if type(ev.job_id) == "string"
 			then remove_pending_job(state, cell_id, ev.job_id)
 			else 0
-		if state.cell_running_job[cell_id] == ev.job_id then
+		local is_running_job = (ev.job_id ~= nil and state.cell_running_job[cell_id] == ev.job_id)
+		local started: number? = nil
+		if is_running_job then
 			state.cell_running_job[cell_id] = nil
+			started = state.cell_started_at[cell_id]
+			state.cell_started_at[cell_id] = nil
+			state.pending_clear[cell_id] = false
 		end
-		state.pending_clear[cell_id] = false
 		local cell = Notebook.find_cell(state.doc, cell_id)
 		if cell == nil or cell.cell_type ~= "code" then
 			clear_cell_exec_tracking(state, cell_id)
+			if not has_active_run(state) and state.deferred_reload_hash ~= nil then
+				state.deferred_reload_hash = nil
+				reload_from_disk(state, state.cx, false)
+			end
 			sync_block_status(state)
 			state.cx:render()
 			return
 		end
 		if ev.status == "aborted" then
-			state.cell_run_state[cell_id] = if remaining > 0 then "queued" else "idle"
+			if not is_running_job and state.cell_running_job[cell_id] ~= nil then
+				state.cell_run_state[cell_id] = "running"
+			else
+				state.cell_run_state[cell_id] = if remaining > 0 then "queued" else "idle"
+			end
+			if not has_active_run(state) and state.deferred_reload_hash ~= nil then
+				state.deferred_reload_hash = nil
+				reload_from_disk(state, state.cx, false)
+			end
 		else
+			if is_running_job and started ~= nil then
+				state.cell_duration_ms[cell_id] = math.max(0, tern.now() - started)
+			end
 			Notebook.finish_cell_run(state.doc, cell_id, ev.execution_count)
-			if remaining > 0 then
+			if not is_running_job and state.cell_running_job[cell_id] ~= nil then
+				state.cell_run_state[cell_id] = "running"
+			elseif remaining > 0 then
 				state.cell_run_state[cell_id] = "queued"
 			else
 				state.cell_run_state[cell_id] = if ev.status == "error" then "error" else "idle"
 			end
-			state.dirty = true
+			mark_local_mutation(state)
+			if not has_active_run(state) then
+				if state.deferred_reload_hash ~= nil then
+					state.deferred_reload_hash = nil
+				end
+				reload_from_disk(state, state.cx, false)
+			end
 			save_notebook(state, false)
 		end
 		sync_block_status(state)
@@ -1114,15 +1286,14 @@ local function run_code_cell(state: BlockState, cx: BlockCx, cell_id: string)
 	submit_cell_job(state, cell)
 end
 
-local function run_all_cells(state: BlockState, cx: BlockCx)
+local function run_code_cells_list(state: BlockState, cx: BlockCx, ids: { string }, empty_msg: string)
 	if state.session == nil or state.sub == nil or not state.sub.active then
 		cx:toast("info", "No Colab session", "Pick or create a Colab session to run cells.")
 		cx:open(Ipc.encode_link("pick_session", { pane = tostring(state.pane) }))
 		return
 	end
-	local ids = Notebook.code_cell_ids(state.doc)
 	if #ids == 0 then
-		cx:toast("info", "No code cells", "Add a code cell to run.")
+		cx:toast("info", "Nothing to run", empty_msg)
 		return
 	end
 	if state.dirty then
@@ -1130,10 +1301,128 @@ local function run_all_cells(state: BlockState, cx: BlockCx)
 	end
 	for _, cid in ipairs(ids) do
 		local cell = Notebook.find_cell(state.doc, cid)
-		if cell ~= nil then
+		if cell ~= nil and cell.cell_type == "code" then
 			submit_cell_job(state, cell)
 		end
 	end
+end
+
+local function run_all_cells(state: BlockState, cx: BlockCx)
+	run_code_cells_list(state, cx, Notebook.code_cell_ids(state.doc), "Add a code cell to run.")
+end
+
+local function run_cells_above(state: BlockState, cx: BlockCx, target_id: string?)
+	if target_id == nil then
+		cx:toast("info", "Nothing to run", "Select a cell first.")
+		return
+	end
+	local _, idx = Notebook.find_cell(state.doc, target_id)
+	if idx == nil then
+		return
+	end
+	local ids: { string } = {}
+	for i = 1, idx - 1 do
+		local c = state.doc.cells[i]
+		if c.cell_type == "code" then
+			table.insert(ids, c.id)
+		end
+	end
+	run_code_cells_list(state, cx, ids, "No code cells above the selected cell.")
+end
+
+local function run_cells_below(state: BlockState, cx: BlockCx, target_id: string?)
+	if target_id == nil then
+		cx:toast("info", "Nothing to run", "Select a cell first.")
+		return
+	end
+	local _, idx = Notebook.find_cell(state.doc, target_id)
+	if idx == nil then
+		return
+	end
+	local ids: { string } = {}
+	for i = idx, #state.doc.cells do
+		local c = state.doc.cells[i]
+		if c.cell_type == "code" then
+			table.insert(ids, c.id)
+		end
+	end
+	run_code_cells_list(state, cx, ids, "No code cells at or below the selected cell.")
+end
+
+local function clear_cell_output_state(state: BlockState, cell_id: string)
+	local cell = Notebook.find_cell(state.doc, cell_id)
+	if cell == nil or cell.cell_type ~= "code" then
+		return
+	end
+	local rs = state.cell_run_state[cell_id]
+	if rs == "running" or rs == "queued" then
+		return
+	end
+	Notebook.clear_outputs(state.doc, cell_id)
+	cell.execution_count = nil
+	state.cell_run_state[cell_id] = "idle"
+	state.cell_duration_ms[cell_id] = nil
+	state.collapsed_outputs[cell_id] = nil
+	mark_local_mutation(state)
+end
+
+local function clear_all_outputs_state(state: BlockState)
+	local changed = false
+	for _, cell in ipairs(state.doc.cells) do
+		if cell.cell_type == "code" then
+			local rs = state.cell_run_state[cell.id]
+			if rs ~= "running" and rs ~= "queued" then
+				if #cell.outputs > 0 or cell.execution_count ~= nil then
+					Notebook.clear_outputs(state.doc, cell.id)
+					cell.execution_count = nil
+					changed = true
+				end
+				state.cell_run_state[cell.id] = "idle"
+				state.cell_duration_ms[cell.id] = nil
+				state.collapsed_outputs[cell.id] = nil
+			end
+		end
+	end
+	if changed then
+		mark_local_mutation(state)
+	end
+end
+
+local function undo_agent_edit(state: BlockState, cx: BlockCx)
+	if state.read_error then
+		return
+	end
+	local prev = state.pre_agent_doc
+	if prev == nil then
+		return
+	end
+	local reverted = clone_doc_snapshot(prev)
+	if not save_notebook(state, false, false, reverted) then
+		return
+	end
+	if state.focused_cell_id ~= nil then
+		blur_editor(state, cx)
+	end
+	state.doc = reverted
+	clear_agent_provenance(state)
+	state.editors = {}
+	state.collapsed_outputs = {}
+	state.md_editing = {}
+	state.last_deleted = nil
+	if state.selected_cell_id == nil or Notebook.find_cell(state.doc, state.selected_cell_id) == nil then
+		state.selected_cell_id = if #state.doc.cells > 0 then state.doc.cells[1].id else nil
+	end
+	for _, cell in ipairs(state.doc.cells) do
+		local rs = state.cell_run_state[cell.id]
+		if rs ~= "running" and rs ~= "queued" then
+			if cell.cell_type == "code" and Notebook.has_error_output(cell.outputs) then
+				state.cell_run_state[cell.id] = "error"
+			elseif rs == "error" then
+				state.cell_run_state[cell.id] = "idle"
+			end
+		end
+	end
+	cx:toast("info", "Reverted Agent edit", ColabCli.basename(state.path))
 end
 
 local function run_or_render_cell(state: BlockState, cx: BlockCx, cell_id: string, advance: boolean)
@@ -1175,7 +1464,7 @@ local function delete_cell_with_undo(state: BlockState, cx: BlockCx, cell_id: st
 	end
 	state.last_deleted = { cell = deleted, index = idx }
 	clear_cell_exec_tracking(state, cell_id)
-	state.dirty = true
+	mark_local_mutation(state)
 	if state.focused_cell_id == cell_id then
 		blur_editor(state, cx)
 	end
@@ -1197,7 +1486,7 @@ local function undo_delete_cell(state: BlockState)
 	state.last_deleted = nil
 	Notebook.restore_cell(state.doc, deleted.cell, deleted.index)
 	state.selected_cell_id = deleted.cell.id
-	state.dirty = true
+	mark_local_mutation(state)
 	if state.banner ~= nil and state.banner.action == "undo_delete" then
 		state.banner = nil
 	end
@@ -1211,7 +1500,8 @@ local function handle_editor_key(state: BlockState, cell: Notebook.Cell, key: Ke
 			local ok, next_src = TextEdit.redo(cell.source, ed)
 			if ok then
 				Notebook.set_cell_source(state.doc, cell.id, next_src)
-				state.dirty = true
+				state.agent_changes[cell.id] = nil
+				mark_local_mutation(state)
 				return true
 			end
 			return false
@@ -1240,7 +1530,8 @@ local function handle_editor_key(state: BlockState, cell: Notebook.Cell, key: Ke
 		}, tern.now())
 		if applied then
 			Notebook.set_cell_source(state.doc, cell.id, next_src)
-			state.dirty = true
+			state.agent_changes[cell.id] = nil
+			mark_local_mutation(state)
 		end
 	end
 
@@ -1377,13 +1668,25 @@ local notebook_block: BlockDef<BlockState> = {
 			selected_id = doc.cells[1].id
 		end
 
+		local initial_run_state: { [string]: View.CellRunState } = {}
+		for _, cell in ipairs(doc.cells) do
+			if cell.cell_type == "code" and Notebook.has_error_output(cell.outputs) then
+				initial_run_state[cell.id] = "error"
+			end
+		end
+
 		local state: BlockState = {
 			pane = cx.pane,
 			cx = cx,
 			path = path,
 			doc = doc,
+			base_doc = clone_doc_snapshot(doc),
+			pre_agent_doc = nil,
+			agent_changes = {},
+			agent_changed_list = {},
 			disk_hash = disk_hash,
 			disk_conflict_hash = nil,
+			deferred_reload_hash = nil,
 			watch_timer = nil,
 			dirty = false,
 			read_error = read_error,
@@ -1399,12 +1702,16 @@ local notebook_block: BlockDef<BlockState> = {
 			selected_cell_id = selected_id,
 			focused_cell_id = nil,
 			editors = {},
-			cell_run_state = {},
+			cell_run_state = initial_run_state,
 			cell_pending_jobs = {},
 			cell_running_job = {},
 			submitting_done_jobs = nil,
 			md_editing = {},
 			pending_clear = {},
+			collapsed_outputs = {},
+			cell_started_at = {},
+			cell_duration_ms = {},
+			copilot_alive = false,
 			blob_cache = {},
 			banner = load_banner,
 			last_deleted = nil,
@@ -1522,12 +1829,12 @@ local notebook_block: BlockDef<BlockState> = {
 			return false
 		elseif key.name == "a" then
 			local created = Notebook.insert_cell(state.doc, state.selected_cell_id, "code", true)
-			state.dirty = true
+			mark_local_mutation(state)
 			focus_cell(state, cx, created.id)
 			return true
 		elseif key.name == "b" then
 			local created = Notebook.insert_cell(state.doc, state.selected_cell_id, "code", false)
-			state.dirty = true
+			mark_local_mutation(state)
 			focus_cell(state, cx, created.id)
 			return true
 		elseif key.name == "m" then
@@ -1537,14 +1844,14 @@ local notebook_block: BlockDef<BlockState> = {
 				end
 				clear_cell_exec_tracking(state, sel_cell.id)
 				state.md_editing[sel_cell.id] = false
-				state.dirty = true
+				mark_local_mutation(state)
 				return true
 			end
 			return false
 		elseif key.name == "y" then
 			if sel_cell ~= nil and Notebook.set_cell_type(state.doc, sel_cell.id, "code") then
 				state.md_editing[sel_cell.id] = nil
-				state.dirty = true
+				mark_local_mutation(state)
 				return true
 			end
 			return false
@@ -1611,7 +1918,8 @@ local notebook_block: BlockDef<BlockState> = {
 			}, tern.now())
 			if applied and next_src ~= cell.source then
 				Notebook.set_cell_source(state.doc, cell.id, next_src)
-				state.dirty = true
+				state.agent_changes[cell.id] = nil
+				mark_local_mutation(state)
 			end
 			return
 		end
@@ -1629,7 +1937,8 @@ local notebook_block: BlockDef<BlockState> = {
 			local applied, prev_src = TextEdit.undo(cell.source, ed)
 			if applied then
 				Notebook.set_cell_source(state.doc, cell.id, prev_src)
-				state.dirty = true
+				state.agent_changes[cell.id] = nil
+				mark_local_mutation(state)
 			end
 			return
 		end
@@ -1644,11 +1953,18 @@ local notebook_block: BlockDef<BlockState> = {
 				attach_session(state, target)
 			elseif ipc_action == "run_all" then
 				run_all_cells(state, cx)
+			elseif ipc_action == "run_above" then
+				run_cells_above(state, cx, state.focused_cell_id or state.selected_cell_id)
+			elseif ipc_action == "run_below" then
+				run_cells_below(state, cx, state.focused_cell_id or state.selected_cell_id)
 			elseif ipc_action == "run_selected" then
 				local target = state.focused_cell_id or state.selected_cell_id
 				if target ~= nil then
 					run_or_render_cell(state, cx, target, false)
 				end
+			elseif ipc_action == "copilot_status" then
+				state.copilot_alive = payload.alive == true
+				cx:render()
 			elseif ipc_action == "restart_kernel" then
 				if state.sub ~= nil and state.sub.active then
 					executor:restart(state.sub)
@@ -1701,6 +2017,13 @@ local notebook_block: BlockDef<BlockState> = {
 
 		local act = tostring(ev.act or "")
 		local val = if ev.value ~= nil then tostring(ev.value) else nil
+		if val == nil then
+			local eq = string.find(act, "=", 1, true)
+			if eq ~= nil then
+				val = string.sub(act, eq + 1)
+				act = string.sub(act, 1, eq - 1)
+			end
+		end
 
 		if act == "pick_session" then
 			cx:open(Ipc.encode_link("pick_session", {
@@ -1716,6 +2039,10 @@ local notebook_block: BlockDef<BlockState> = {
 			end
 		elseif act == "run_all" then
 			run_all_cells(state, cx)
+		elseif act == "run_above" then
+			run_cells_above(state, cx, val or state.selected_cell_id)
+		elseif act == "run_below" then
+			run_cells_below(state, cx, val or state.selected_cell_id)
 		elseif act == "interrupt" then
 			if state.sub ~= nil and state.sub.active then
 				executor:interrupt(state.sub, false)
@@ -1728,23 +2055,82 @@ local notebook_block: BlockDef<BlockState> = {
 			save_notebook(state, true, true)
 		elseif act == "reload_from_disk" then
 			reload_from_disk(state, cx, true)
+		elseif act == "clear_cell_output" and val ~= nil then
+			clear_cell_output_state(state, val)
+		elseif act == "clear_all_outputs" then
+			clear_all_outputs_state(state)
+		elseif act == "toggle_collapse_output" and val ~= nil then
+			state.collapsed_outputs[val] = not (state.collapsed_outputs[val] == true)
 		elseif act == "ask_agent" then
 			cx:open(Ipc.encode_link("ask_agent", {
 				pane = tostring(state.pane),
+				intent = "ask",
+			}))
+		elseif act == "ask_claude" then
+			cx:open(Ipc.encode_link("ask_agent", {
+				pane = tostring(state.pane),
+				intent = "ask",
+				command = "claude",
 			}))
 		elseif act == "ask_cell" and val ~= nil then
 			state.selected_cell_id = val
 			cx:open(Ipc.encode_link("ask_agent", {
 				pane = tostring(state.pane),
 				cell = val,
+				intent = "ask",
 			}))
+		elseif act == "fix_cell" and val ~= nil then
+			state.selected_cell_id = val
+			cx:open(Ipc.encode_link("ask_agent", {
+				pane = tostring(state.pane),
+				cell = val,
+				intent = "fix_error",
+				direct = "1",
+			}))
+		elseif act == "analyze_cell" and val ~= nil then
+			state.selected_cell_id = val
+			cx:open(Ipc.encode_link("ask_agent", {
+				pane = tostring(state.pane),
+				cell = val,
+				intent = "analyze_output",
+				direct = "1",
+			}))
+		elseif act == "copy_mcp_config" then
+			cx:open(Ipc.encode_link("copy_mcp_config", {
+				pane = tostring(state.pane),
+			}))
+		elseif act == "jump_agent_change" then
+			for _, entry in ipairs(state.agent_changed_list) do
+				if entry.kind ~= "deleted" and Notebook.find_cell(state.doc, entry.id) ~= nil then
+					if state.focused_cell_id ~= nil and state.focused_cell_id ~= entry.id then
+						blur_editor(state, cx)
+					end
+					state.selected_cell_id = entry.id
+					break
+				end
+			end
+		elseif act == "run_agent_changed" then
+			local ids: { string } = {}
+			for _, entry in ipairs(state.agent_changed_list) do
+				if entry.kind == "edited" or entry.kind == "added" then
+					local cell = Notebook.find_cell(state.doc, entry.id)
+					if cell ~= nil and cell.cell_type == "code" then
+						table.insert(ids, cell.id)
+					end
+				end
+			end
+			run_code_cells_list(state, cx, ids, "No changed code cells to run.")
+		elseif act == "undo_agent_edit" then
+			undo_agent_edit(state, cx)
+		elseif act == "dismiss_agent_changes" then
+			clear_agent_provenance(state)
 		elseif act == "add_code" then
 			local created = Notebook.insert_cell(state.doc, nil, "code", false)
-			state.dirty = true
+			mark_local_mutation(state)
 			focus_cell(state, cx, created.id)
 		elseif act == "add_md" then
 			local created = Notebook.insert_cell(state.doc, nil, "markdown", false)
-			state.dirty = true
+			mark_local_mutation(state)
 			focus_cell(state, cx, created.id)
 		elseif act == "dismiss_banner" then
 			state.banner = nil
@@ -1772,12 +2158,12 @@ local notebook_block: BlockDef<BlockState> = {
 		elseif act == "move_up" and val ~= nil then
 			if Notebook.move_cell(state.doc, val, -1) then
 				state.selected_cell_id = val
-				state.dirty = true
+				mark_local_mutation(state)
 			end
 		elseif act == "move_down" and val ~= nil then
 			if Notebook.move_cell(state.doc, val, 1) then
 				state.selected_cell_id = val
-				state.dirty = true
+				mark_local_mutation(state)
 			end
 		elseif act == "toggle_type" and val ~= nil then
 			local cell = Notebook.find_cell(state.doc, val)
@@ -1794,12 +2180,12 @@ local notebook_block: BlockDef<BlockState> = {
 					if next_type == "markdown" and state.focused_cell_id == val then
 						blur_editor(state, cx)
 					end
-					state.dirty = true
+					mark_local_mutation(state)
 				end
 			end
 		elseif act == "add_below" and val ~= nil then
 			local created = Notebook.insert_cell(state.doc, val, "code", false)
-			state.dirty = true
+			mark_local_mutation(state)
 			focus_cell(state, cx, created.id)
 		elseif act == "delete_cell" and val ~= nil then
 			delete_cell_with_undo(state, cx, val)
@@ -1954,6 +2340,7 @@ tern.on("message", function(ev: HostMessage, _cx: EffectCx)
 									st.fallback_reason = nil
 									st.cell_pending_jobs = {}
 									st.cell_running_job = {}
+									st.cell_started_at = {}
 									for cell_id, cst in pairs(st.cell_run_state) do
 										if cst == "queued" or cst == "running" then
 											st.cell_run_state[cell_id] = "idle"
@@ -2029,6 +2416,19 @@ tern.on("message", function(ev: HostMessage, _cx: EffectCx)
 		end
 		local imgs = export_agent_images(st, target_cell_id)
 
+		local intent: AgentPrompt.PromptIntent? = nil
+		if
+			req.intent == "general"
+			or req.intent == "fix_error"
+			or req.intent == "analyze_output"
+			or req.intent == "custom"
+		then
+			intent = req.intent :: AgentPrompt.PromptIntent
+		end
+		local instruction = if type(req.instruction) == "string" and req.instruction ~= ""
+			then (req.instruction :: string)
+			else nil
+
 		local function reply_context()
 			if st.stopped then
 				ev:reply({ ok = false, detail = "Notebook pane closed." })
@@ -2042,6 +2442,8 @@ tern.on("message", function(ev: HostMessage, _cx: EffectCx)
 				exported_images = imgs,
 				python_bin = resolved_python_bin,
 				agent_script = AGENT_SCRIPT,
+				intent = intent,
+				instruction = instruction,
 			})
 			local mcp_cmd = AgentPrompt.build_mcp_cli_command(resolved_python_bin, AGENT_SCRIPT)
 			ev:reply({

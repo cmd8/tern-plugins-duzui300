@@ -1,6 +1,6 @@
 # Colab Notebook (`notebook-colab`)
 
-A Tern 1.0.3 plugin for opening, editing, and executing local `.ipynb` notebooks against a Google Colab runtime through `google-colab-cli`.
+A Tern plugin for opening, editing, and executing local `.ipynb` notebooks against a Google Colab runtime through `google-colab-cli`.
 
 ## Prerequisites
 
@@ -25,14 +25,13 @@ Opening any `.ipynb` file from the Files pane, command palette, drag-and-drop, o
 
 ## Features
 
-- Opens and saves nbformat 4.x `.ipynb` files while preserving unknown top-level, cell, and output keys, source formatting, and existing disk cell IDs.
-- Supports code and Markdown cells with Python syntax highlighting, line-number gutters, native selection and undo, and double-click-to-edit Markdown previews.
-- Renders `stdout`, `stderr`, ANSI text, rich `text/plain` and `text/markdown` outputs, tracebacks, and inline PNG/JPEG/GIF/WebP images via content-hashed `cx:blob` caching.
-- Shares one persistent bridge process and FIFO execution queue per Colab session across multiple open notebook panes, routing cell outputs strictly to the owning pane.
-- Automatically attaches on load only when exactly one active non-orphaned Colab session exists.
-- Automatically hot-reloads external `.ipynb` changes from disk while protecting unsaved edits and active cell runs with a non-destructive reload banner.
-- One-click **Ask Agent** split-pane handoff from the toolbar, individual cell cards (highlighted on error cells), and command palette, with automatic notebook save and plot PNG export.
-- Palette commands (`Colab Notebook: ...`) for running all cells, picking/creating/stopping sessions, interrupting or restarting the kernel, saving, reloading from disk, asking an agent, copying the Claude Code MCP setup command, and retrying the streaming bridge.
+- **Calm document canvas.** Borderless two-column cell layout with a left execution gutter, live running spinner and elapsed timer, completed cell durations, recessed Python editors, canvas-native Markdown previews, and a single compact toolbar plus native Tern `status` dock that stay clean down to 600 px split-pane width.
+- **Focused cell chrome and native right-click menu.** Only the selected cell shows an action strip (with one primary **Run** button). Every cell exposes a native right-click menu for running the cell, running above/below, asking or fixing with an Agent, reordering, converting type, collapsing or clearing outputs, and deleting.
+- **Full nbformat 4.x fidelity.** Opens and saves `.ipynb` files while preserving unknown top-level, cell, and output keys, source formatting, and existing disk cell IDs.
+- **Streaming remote execution.** Shares one persistent bridge process and FIFO execution queue per Colab session across multiple open notebook panes, routing `stdout`, `stderr`, ANSI text, Markdown, tracebacks, and inline PNG/JPEG/GIF/WebP images strictly to the owning pane.
+- **Cell-level 3-way merge and Copilot provenance.** External Agent edits to disjoint cells merge seamlessly without interrupting local editing. A contextual Copilot strip summarizes changed cells with one-click **Jump**, **Run Changed**, and **Undo** (restoring the pre-Agent snapshot).
+- **Intent-guided Agent Copilot.** Toolbar **Copilot** and cell **Ask…** prompt for an optional instruction before dispatching to a split Agent pane. Failing cells include a one-click **Fix with Agent** action with traceback and upstream executed cell context; plots and rich results include one-click **Analyze**.
+- **Palette commands (`Colab Notebook: ...`).** Run all, above, or below selected cell; pick, create, or stop sessions; interrupt or restart the kernel; save or reload from disk; ask an Agent or Claude Code split; copy the MCP command; and retry the streaming bridge.
 
 ## Keyboard Shortcuts
 
@@ -61,36 +60,33 @@ Opening any `.ipynb` file from the Files pane, command palette, drag-and-drop, o
 
 ## Agent Integration (Claude Code / Codex)
 
-### One-click Ask Agent split pane
+### Guided Ask, Fix with Agent, and Analyze
 
-Click **Ask Agent** in the notebook toolbar to send a grounded overview of the notebook, or click **Ask** on any cell header (accented when the cell errored) to focus on that cell's source, outputs, and traceback. Before opening or reusing a split Agent pane via Tern's `cx.agents` API, the host flushes unsaved edits to disk and exports up to 4 rendered plot images (`PNG`/`JPEG`/`GIF`/`WebP`) so multimodal agents can inspect plots directly.
+- **Copilot** (toolbar) or **Ask…** (selected cell) opens a quick instruction prompt (press Enter blank for a general review/fix, or Esc to cancel) before sending grounded notebook context to a split Agent pane via Tern's `cx.agents` API.
+- **Fix with Agent** on any cell error output skips the prompt and sends the traceback plus recent upstream executed cells immediately.
+- **Analyze** on plots and rich results skips the prompt and exports up to 4 rendered plot images (`PNG`/`JPEG`/`GIF`/`WebP`) so multimodal agents can inspect figures directly.
+- The toolbar **Copilot** button and bottom status bar reflect live split-pane status (`Copilot · Live`).
 
-Block-scoped palette commands:
+### Automatic 3-way merge and Undo Agent Edit
 
-- **Colab Notebook: Ask Agent (Notebook)**. Sends a notebook overview to the split Agent pane.
-- **Colab Notebook: Ask Agent (Selected Cell)**. Sends the focused or selected cell to the split Agent pane.
-- **Colab Notebook: Ask Claude Code (Split)**. Opens or reuses a `claude` split pane with notebook context.
-- **Colab Notebook: Reload from Disk**. Force-reloads the `.ipynb` file from disk.
-- **Colab Notebook: Copy Claude Code MCP Command**. Copies the ready-to-run `claude mcp add` command to the clipboard.
+The host watches the open `.ipynb` file on disk every 1.5 seconds via SHA-256 content hashing:
 
-### Automatic `.ipynb` hot-reload
-
-The host watches the open `.ipynb` file on disk every 1.5 seconds via SHA-256 content hashing. When an external agent or editor saves changes:
-
-- If the pane has no unsaved local edits and no active cell runs, the notebook hot-reloads in place, preserving unchanged cell editors and content-hashed image blobs.
-- If local edits are unsaved or a cell is queued/running, the pane keeps your local state intact and displays a **Reload from Disk** warning banner instead of overwriting your work.
+- Disjoint edits by an external agent merge cleanly with unsaved local edits in other cells, preserving your cursor and editor focus.
+- Changed cells are tagged (`Agent edited`, `Agent added`, `Agent ran`) and surfaced in a dismissible Copilot strip with **Jump**, **Run Changed**, and **Undo**.
+- Overlapping edits to the same cell or active kernel runs keep your local state safe and show a **Reload from disk** warning strip.
 
 ### Closed-loop CLI helper and MCP server
 
-`scripts/nb_agent.py` lets terminal agents inspect, edit, and execute notebooks atomically without provisioning or stopping Colab VMs:
+`scripts/nb_agent.py` lets terminal agents inspect, patch, edit, and execute notebooks atomically without provisioning or stopping Colab VMs:
 
 ```sh
 python scripts/nb_agent.py read --notebook path/to/notebook.ipynb
+python scripts/nb_agent.py patch --notebook path/to/notebook.ipynb --cell <id_or_idx> --old "lr = 1e-2" --new "lr = 1e-3"
 python scripts/nb_agent.py edit --notebook path/to/notebook.ipynb --cell <id_or_idx> --source-file cell.py
 python scripts/nb_agent.py run --notebook path/to/notebook.ipynb --session <session> --cell <id_or_idx>
 ```
 
-To expose the same notebook tools to Claude Code over stdio MCP, run **Colab Notebook: Copy Claude Code MCP Command** from the palette or register the server directly:
+To expose the same notebook tools to Claude Code over stdio MCP, select **Copy MCP command** from the toolbar `…` menu (or the command palette), or register the server directly:
 
 ```sh
 claude mcp add notebook-colab -- "<python>" "<plugin-dir>/scripts/nb_agent.py" --mcp
@@ -100,7 +96,7 @@ claude mcp add notebook-colab -- "<python>" "<plugin-dir>/scripts/nb_agent.py" -
 
 By default, the host launches `scripts/colab_bridge.py` inside the `google-colab-cli` Python virtual environment. The bridge holds one WebSocket connection per Colab session, streams `stdout`/`stderr`/`display_data`/`clear_output`/`update_display_data` live, supports `interrupt` without killing the kernel, and keeps `_own_kernel = False` so closing Tern never tears down your remote runtime.
 
-If the venv Python is unavailable, `google-colab-cli` changes its internal API (bridge exit code `2`), the handshake times out, or the bridge exits repeatedly, the executor switches automatically to `colab exec -s <session> -f <tmp.ipynb> --timeout 0`. Outputs still appear and persist to disk when each cell finishes, and you can click the `CLI fallback` chip or run **Colab Notebook: Retry Streaming Bridge** at any time.
+If the venv Python is unavailable, `google-colab-cli` changes its internal API (bridge exit code `2`), the handshake times out, or the bridge exits repeatedly, the executor switches automatically to `colab exec -s <session> -f <tmp.ipynb> --timeout 0`. A `CLI fallback` chip appears in the toolbar so you can click it or run **Colab Notebook: Retry Streaming Bridge** at any time.
 
 ## Remote Working Directory Note
 
@@ -108,7 +104,7 @@ Remote Colab cells execute on the remote Google Colab VM (where `google-colab-cl
 
 ## Development Tests
 
-Run the Luau unit tests with `lune` and the Python bridge protocol tests with `unittest`:
+Run the Luau unit tests with `lune` and the Python tests with `unittest`:
 
 ```sh
 lune run tests/notebook_spec.luau
