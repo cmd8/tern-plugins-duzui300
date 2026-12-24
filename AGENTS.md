@@ -10,11 +10,11 @@ Repository conventions for coding agents.
 
 - Documentation and comments in English.
 - Read Tern's plugin SDK before changing a view: the installed SDK writes `tern.d.luau` via `tern plugin types .`, and the book is at <https://docs.stencil.so/tern/>.
-- Never commit secrets, tokens, session files, `*.db` sidecars or absolute paths from a developer machine.
-- Keep window-half handlers inside the 50 ms budget. Move file and SQLite work into a `node` helper started with `tern.process.run`.
-- The plugin reads the agents' data stores. Treat them as read-only unless the task is explicitly a delete feature, and confirm destructive actions twice.
-- Use `tern plugin link plugins/<id>` and `tern plugin reload` to test. Watch for `plugin window entry failed to load` in Tern's log after syntax errors.
-- Run `node --check` on changed JavaScript helpers before finishing.
+- Never commit secrets, tokens, session files, `*.db` sidecars, `__pycache__` / `*.pyc` files, or absolute paths from a developer machine.
+- Keep window-half handlers inside the 50 ms budget. Move heavy file, SQLite, network, or runtime work into `host.luau` or a helper process started with `tern.process.run` / `tern.process.spawn`.
+- Treat external tool data stores as read-only unless the task is explicitly a mutation or delete feature. Confirm destructive or billable actions (such as permanent deletion or provisioning/stopping remote Colab VMs) explicitly.
+- Use `tern plugin link plugins/<dir>` and `tern plugin reload` to test. Watch for `plugin window entry failed to load` or CSS parse errors in Tern's log after edits.
+- Run `node --check` on changed JavaScript helpers and run the plugin's unit tests (`lune run ...`, `python -B -m unittest ...`) when present before finishing.
 
 ## Pull requests
 

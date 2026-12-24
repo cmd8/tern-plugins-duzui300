@@ -7,23 +7,25 @@ A small collection of plugins for [Tern](https://stencil.so/tern), Stencil's Rus
 | Plugin | What it does | Status |
 | --- | --- | --- |
 | [Agent Sessions](plugins/agent-sessions/README.md) | Browse local Claude Code, Antigravity, Pi, omp and Carly session histories in a native block, resume or focus live panes, Quick Resume from the palette, and tag them cleanly. | Available |
-| [NetEase](plugins/netease/README.md) | Now playing, cover art, lyrics drawer, play/pause, next and previous, per-app volume, and widget-bar controls for the NetEase Cloud Music desktop client. No login. | Available (Windows) |
-| [Flow Board](plugins/flowboard/README.md) | A responsive Markdown board with drag-and-drop lanes, balanced columns, a docked card inspector, live disk sync, and in-place `TODO.md` editing. | Available |
+| [Bosquejo](plugins/Bosquejo/README.md) | A spatial drill-down directory explorer block with nested module cards, file-type composition bars, Git priority sorting, manual drag order, in-tab Auto-Follow, native instant preview, fuzzy folder jump, rename, and two-step delete. | Available |
+| [Colab Notebook](plugins/NotebookColab/README.md) | Open, edit, and run local `.ipynb` notebooks on Google Colab via `google-colab-cli` with streaming outputs, inline plots, calm document canvas, cell-level 3-way merge, split-pane Agent Copilot handoffs, and a closed-loop CLI/MCP helper. | Available |
+| [Flow Board](plugins/flowboard/README.md) | A responsive Markdown board with drag-and-drop lanes, balanced columns, layout animations, a docked card inspector, live disk sync, and in-place `TODO.md` editing. | Available |
+| [NetEase](plugins/netease/README.md) | Now playing, cover art, lyrics drawer, play/pause, next and previous, per-app volume, Carly tools, and widget-bar controls for the NetEase Cloud Music desktop client. No login. | Available (Windows) |
 | [Todo Canvas](plugins/TodoCanvas/README.md) | An interactive 19th-century uranographic constellation atlas for Markdown TODO files with semantic links, drag-and-drop group management, Quick-Capture, and lossless two-way sync. | Available |
-| [Bosquejo](plugins/Bosquejo/README.md) | A spatial drill-down directory explorer block with nested module cards, file-type composition bars, Git priority sorting, sibling-jump breadcrumbs, native instant preview, fuzzy folder jump, rename, and two-step delete. | Available |
 
 ## Install
 
-From GitHub:
+From GitHub (replace `<plugin>` with any folder under `plugins/`):
 
 ```sh
-tern plugin install github.com/duzui300/tern-plugins/plugins/agent-sessions
+tern plugin install github.com/duzui300/tern-plugins/plugins/NotebookColab
+tern plugin reload
 ```
 
 From a local checkout:
 
 ```sh
-tern plugin link plugins/agent-sessions
+tern plugin link plugins/NotebookColab
 tern plugin reload
 ```
 
@@ -33,18 +35,15 @@ tern plugin reload
 
 ```
 plugins/
-  agent-sessions/     one self-contained plugin per directory
-    plugin.toml
-    window.luau
-    scan.js
-    transcript.js
-    tags.js
-    delete.js
-    README.md
-    docs/
+  agent-sessions/     Unified local AI agent session browser & quick resume (Luau + Node.js)
+  Bosquejo/           Spatial drill-down directory explorer & instant preview (Luau + Node.js)
+  flowboard/          Responsive Markdown Kanban board with live disk sync (Luau)
+  netease/            NetEase Cloud Music player & widget controls (Luau + Windows C# helper)
+  NotebookColab/      Google Colab .ipynb runner & Agent Copilot workflow (Luau + Python)
+  TodoCanvas/         Uranographic constellation atlas for Markdown TODOs (Luau + Node.js)
 ```
 
-Every plugin directory holds its manifest, Luau entry, helper scripts and documentation. Helper scripts are plain Node.js files beside the entry: no build step and no package manager.
+Every plugin directory is self-contained with its `plugin.toml` manifest, Luau entry files (`host.luau` / `window.luau`), stylesheets, optional helper scripts, tests, README, and `docs/` screenshots. There is no build step and no package manager.
 
 ## Development
 

@@ -18,6 +18,15 @@ The plugin edits Markdown in place with lossless round-tripping: indented subtas
 
 ## Install
 
+From GitHub:
+
+```sh
+tern plugin install github.com/duzui300/tern-plugins/plugins/flowboard
+tern plugin reload
+```
+
+From a local checkout:
+
 ```sh
 tern plugin link plugins/flowboard
 tern plugin reload
@@ -86,3 +95,7 @@ tern plugin list
 ```
 
 No build step or external dependencies are required.
+
+## License
+
+MIT. See the repository [LICENSE](../../LICENSE).
