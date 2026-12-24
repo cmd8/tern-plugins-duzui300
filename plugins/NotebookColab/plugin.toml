@@ -1,0 +1,15 @@
+schema = 1
+id = "notebook-colab"
+name = "Colab Notebook"
+version = "0.1.0"
+description = "Open .ipynb notebooks and run their cells on a Google Colab runtime via google-colab-cli."
+icon = "file-code"
+host = "host.luau"
+window = "window.luau"
+styles = ["styles/notebook.css"]
+
+[[blocks]]
+id = "notebook"
+title = "Colab Notebook"
+icon = "file-code"
+files = ["*.ipynb"]
