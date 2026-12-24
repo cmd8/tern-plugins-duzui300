@@ -397,6 +397,20 @@ local function render_cell(state: ViewState, cx: BlockCx, cell: Notebook.Cell, i
 
 	table.insert(
 		tools,
+		ui.button("Ask", {
+			key = "ask",
+			icon = "sparkle",
+			size = "sm",
+			variant = if run_state == "error" then "default" else "quiet",
+			tone = if run_state == "error" then "accent" else nil,
+			title = if run_state == "error"
+				then "Ask Agent to fix this failing cell"
+				else "Ask Agent about this cell",
+			actions = { click = "ask_cell=" .. cell.id },
+		})
+	)
+	table.insert(
+		tools,
 		ui.button("", {
 			key = "up",
 			icon = "arrow-up",
@@ -677,6 +691,17 @@ local function render_toolbar(state: ViewState): Node
 			variant = if state.dirty then "primary" else "default",
 			title = "Save notebook (Ctrl+S)",
 			actions = { click = "save" },
+		})
+	)
+	table.insert(
+		right_items,
+		ui.button("Ask Agent", {
+			key = "ask-agent",
+			icon = "sparkle",
+			size = "sm",
+			variant = "default",
+			title = "Send notebook context to an Agent split pane",
+			actions = { click = "ask_agent" },
 		})
 	)
 	table.insert(

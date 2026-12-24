@@ -49,11 +49,138 @@ local function filter_active_sessions(sessions: any): { ColabCli.SessionRow }
 end
 
 local in_flight_ops: { [string]: boolean } = {}
+local in_flight_ask: { [number]: boolean } = {}
+local agent_pane_by_notebook: { [number]: number } = {}
 
 local flow_pick_session: (cx: WindowCx, pane: number?, current_session: string?) -> ()
 local flow_create_session: (cx: WindowCx, pane: number?) -> ()
 local flow_stop_session_confirm: (cx: WindowCx, pane: number?, session_name: string) -> ()
 local flow_stop_session_choose: (cx: WindowCx, pane: number?, preloaded: { ColabCli.SessionRow }?) -> ()
+
+local function command_basename(cmd: string): string
+	local trimmed = string.match(cmd, "^%s*(.-)%s*$") or ""
+	trimmed = string.gsub(trimmed, '^"(.-)"$', "%1")
+	trimmed = string.gsub(trimmed, "^'(.-)'$", "%1")
+	local base = string.match(trimmed, "([^/\\]+)$") or trimmed
+	local lower = string.lower(base)
+	lower = string.gsub(lower, "%.exe$", "")
+	lower = string.gsub(lower, "%.cmd$", "")
+	lower = string.gsub(lower, "%.bat$", "")
+	return lower
+end
+
+local function command_matches_agent(agent_cmd: string?, explicit_command: string?): boolean
+	if explicit_command == nil or explicit_command == "" then
+		return true
+	end
+	if type(agent_cmd) ~= "string" or agent_cmd == "" then
+		return false
+	end
+	local actual_base = command_basename(agent_cmd)
+	local expected_base = command_basename(explicit_command)
+	return actual_base ~= "" and actual_base == expected_base
+end
+
+local function flow_ask_agent(cx: WindowCx, pane: number?, cell_id: string?, explicit_command: string?)
+	if pane == nil then
+		cx:toast("warning", "Ask Agent", "Focus a Colab Notebook pane first.")
+		return
+	end
+	if in_flight_ask[pane] then
+		return
+	end
+	in_flight_ask[pane] = true
+	cx.hosts
+		:send(nil, { op = "prepare_agent_context", pane = pane, cell_id = cell_id }, { timeout_ms = 15000 })
+		:next(function(resp, err, next_cx)
+			in_flight_ask[pane] = nil
+			if next_cx == nil then
+				return
+			end
+			if err ~= nil then
+				next_cx:toast("error", "Ask Agent", tostring(err))
+				return
+			end
+			if type(resp) ~= "table" or resp.ok ~= true or type(resp.prompt) ~= "string" then
+				local detail = if type(resp) == "table" and type(resp.detail) == "string"
+					then resp.detail
+					else "Could not prepare notebook context."
+				next_cx:toast("warning", "Ask Agent", detail)
+				return
+			end
+
+			local existing_pane = agent_pane_by_notebook[pane]
+			if existing_pane ~= nil then
+				local list_ok, agents = pcall(function()
+					return next_cx.agents:list()
+				end)
+				local matched: AgentBlock? = nil
+				if list_ok and type(agents) == "table" then
+					for _, ag in ipairs(agents) do
+						if ag.pane == existing_pane and ag.state ~= "exited" then
+							matched = ag
+							break
+						end
+					end
+				end
+				if matched == nil then
+					agent_pane_by_notebook[pane] = nil
+				elseif command_matches_agent(matched.command, explicit_command) then
+					local ask_ok, ask_res = pcall(function()
+						return next_cx.agents:try_ask(existing_pane, resp.prompt)
+					end)
+					if ask_ok and type(ask_res) == "table" then
+						if ask_res.status == "accepted" or ask_res.status == "queued" then
+							next_cx:toast("info", "Sent notebook context to Agent")
+							return
+						elseif ask_res.status == "busy" then
+							next_cx:toast(
+								"warning",
+								"Agent pane is busy",
+								"Wait for the current turn to finish before sending another prompt."
+							)
+							return
+						end
+					end
+					agent_pane_by_notebook[pane] = nil
+				end
+			end
+
+			local cwd = if type(resp.cwd) == "string" and resp.cwd ~= "" then resp.cwd else "."
+			local start_ok, new_pane_or_err = pcall(function()
+				return next_cx.agents:start({
+					prompt = resp.prompt,
+					cwd = cwd,
+					command = explicit_command,
+					how = "split",
+				})
+			end)
+			if start_ok and type(new_pane_or_err) == "number" then
+				agent_pane_by_notebook[pane] = new_pane_or_err
+				next_cx:toast("info", "Opened Agent pane")
+			else
+				next_cx:toast("warning", "Could not start Agent pane", tostring(new_pane_or_err))
+			end
+		end)
+end
+
+local function flow_copy_mcp_command(cx: WindowCx)
+	cx.hosts:send(nil, { op = "get_mcp_command" }, { timeout_ms = 15000 }):next(function(resp, err, next_cx)
+		if next_cx == nil then
+			return
+		end
+		if err ~= nil then
+			next_cx:toast("error", "MCP config", tostring(err))
+			return
+		end
+		if type(resp) ~= "table" or resp.ok ~= true or type(resp.command) ~= "string" then
+			next_cx:toast("warning", "MCP config", "Could not build Claude Code MCP command.")
+			return
+		end
+		next_cx:copy(resp.command)
+		next_cx:toast("success", "Copied Claude Code MCP command", resp.command)
+	end)
+end
 
 flow_stop_session_confirm = function(cx: WindowCx, pane: number?, session_name: string)
 	local safe = ColabCli.sanitize_session_name(session_name)
@@ -400,9 +527,26 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 	elseif parsed.action == "confirm_interrupt_shared" then
 		flow_confirm_interrupt_shared(cx, pane, parsed.params.session or "Colab")
 		return { handled = true }
+	elseif parsed.action == "ask_agent" then
+		local cell = if parsed.params.cell ~= nil and parsed.params.cell ~= ""
+			then parsed.params.cell
+			else nil
+		flow_ask_agent(cx, pane, cell, nil)
+		return { handled = true }
 	end
 
 	return { handled = true }
+end)
+
+tern.on("pane_closed", function(ev: PaneLifecycleEvent, _cx: WindowCx)
+	local closed = ev.pane
+	in_flight_ask[closed] = nil
+	agent_pane_by_notebook[closed] = nil
+	for nb_pane, agent_pane in pairs(agent_pane_by_notebook) do
+		if agent_pane == closed then
+			agent_pane_by_notebook[nb_pane] = nil
+		end
+	end
 end)
 
 tern.command({
@@ -482,5 +626,55 @@ tern.command({
 	block = BLOCK_KIND,
 	run = function(cx: WindowCx)
 		send_pane_ipc(cx, cx.session:focused(), "retry_bridge")
+	end,
+})
+
+tern.command({
+	id = "ask_agent",
+	title = "Colab Notebook: Ask Agent (Notebook)",
+	icon = "sparkle",
+	block = BLOCK_KIND,
+	run = function(cx: WindowCx)
+		flow_ask_agent(cx, cx.session:focused(), nil, nil)
+	end,
+})
+
+tern.command({
+	id = "ask_cell",
+	title = "Colab Notebook: Ask Agent (Selected Cell)",
+	icon = "sparkle",
+	block = BLOCK_KIND,
+	run = function(cx: WindowCx)
+		flow_ask_agent(cx, cx.session:focused(), "__selected__", nil)
+	end,
+})
+
+tern.command({
+	id = "ask_claude",
+	title = "Colab Notebook: Ask Claude Code (Split)",
+	icon = "sparkle",
+	block = BLOCK_KIND,
+	run = function(cx: WindowCx)
+		flow_ask_agent(cx, cx.session:focused(), nil, "claude")
+	end,
+})
+
+tern.command({
+	id = "reload_disk",
+	title = "Colab Notebook: Reload from Disk",
+	icon = "repeat",
+	block = BLOCK_KIND,
+	run = function(cx: WindowCx)
+		send_pane_ipc(cx, cx.session:focused(), "reload_disk")
+	end,
+})
+
+tern.command({
+	id = "copy_mcp_config",
+	title = "Colab Notebook: Copy Claude Code MCP Command",
+	icon = "copy",
+	block = BLOCK_KIND,
+	run = function(cx: WindowCx)
+		flow_copy_mcp_command(cx)
 	end,
 })

@@ -6,12 +6,16 @@ local ColabCli = require("./lib/colab_cli")
 local Ipc = require("./lib/ipc")
 local Executor = require("./lib/executor")
 local View = require("./lib/view")
+local AgentPrompt = require("./lib/agent_prompt")
 
 type BlockState = {
 	pane: number,
 	cx: BlockCx,
 	path: string,
 	doc: Notebook.NotebookDoc,
+	disk_hash: string?,
+	disk_conflict_hash: string?,
+	watch_timer: TimerHandle?,
 	dirty: boolean,
 	read_error: boolean,
 	stopped: boolean,
@@ -53,6 +57,18 @@ local JSON_CODEC: Notebook.JsonCodec = {
 }
 
 local BRIDGE_SCRIPT = ColabCli.join_path(tern.plugin.dir, "scripts/colab_bridge.py")
+local AGENT_SCRIPT = ColabCli.join_path(tern.plugin.dir, "scripts/nb_agent.py")
+
+local MAX_NOTEBOOK_BYTES = 32 * 1024 * 1024
+local DISK_WATCH_INTERVAL_MS = 1500
+local MAX_AGENT_IMAGES = 4
+local MAX_EXPORT_IMAGE_BYTES = 4 * 1024 * 1024
+local EXPORT_IMAGE_SPECS = {
+	{ mime = "image/png", ext = "png" },
+	{ mime = "image/jpeg", ext = "jpg" },
+	{ mime = "image/gif", ext = "gif" },
+	{ mime = "image/webp", ext = "webp" },
+}
 
 local executor = Executor.new()
 local panes_by_id: { [number]: BlockState } = {}
@@ -340,9 +356,36 @@ local function move_vertical_16(s: string, offset16: number, delta: number): num
 	return math.min(next_start + col, next_end)
 end
 
-local function save_notebook(state: BlockState, explicit: boolean): boolean
-	if state.read_error and not explicit then
+local function save_notebook(state: BlockState, notify_success: boolean, force_overwrite: boolean?): boolean
+	local overwrite = force_overwrite == true
+	if state.read_error and not overwrite then
 		return false
+	end
+	if not overwrite then
+		local conflict_hash: string? = state.disk_conflict_hash
+		if state.disk_hash ~= nil then
+			local read_ok, raw = pcall(tern.fs.read, state.path, MAX_NOTEBOOK_BYTES)
+			if read_ok and type(raw) == "string" then
+				local current_disk_hash = tern.sha256(raw)
+				if current_disk_hash ~= state.disk_hash then
+					conflict_hash = current_disk_hash
+				end
+			end
+		end
+		if conflict_hash ~= nil then
+			state.disk_conflict_hash = conflict_hash
+			state.banner = {
+				kind = "warn",
+				text = "Notebook changed on disk; auto-save paused. Reload from Disk or press Ctrl+S to overwrite.",
+				action = "reload_from_disk",
+				action_label = "Reload from Disk",
+			}
+			state.dirty = true
+			if not state.stopped then
+				state.cx:render()
+			end
+			return false
+		end
 	end
 	local enc_ok, payload = pcall(function()
 		return tern.json.encode(Notebook.encode(state.doc, JSON_CODEC), true)
@@ -364,9 +407,14 @@ local function save_notebook(state: BlockState, explicit: boolean): boolean
 		end
 		return false
 	end
+	state.disk_hash = tern.sha256(payload)
+	state.disk_conflict_hash = nil
 	state.dirty = false
 	state.read_error = false
-	if explicit and not state.stopped then
+	if state.banner ~= nil and state.banner.action == "reload_from_disk" then
+		state.banner = nil
+	end
+	if notify_success and not state.stopped then
 		state.cx:toast("success", "Saved", ColabCli.basename(state.path))
 	end
 	return true
@@ -403,6 +451,253 @@ local function blur_editor(state: BlockState, cx: BlockCx)
 		end
 	end
 	cx:frame({ { "focus", tern.json.null } })
+end
+
+local function has_active_run(state: BlockState): boolean
+	for _, run_state in pairs(state.cell_run_state) do
+		if run_state == "running" or run_state == "queued" then
+			return true
+		end
+	end
+	return false
+end
+
+local function clear_cell_exec_tracking(state: BlockState, cell_id: string)
+	state.cell_run_state[cell_id] = nil
+	state.cell_pending_jobs[cell_id] = nil
+	state.cell_running_job[cell_id] = nil
+	state.pending_clear[cell_id] = nil
+end
+
+local function cancel_disk_watch(state: BlockState)
+	if state.watch_timer ~= nil then
+		local handle = state.watch_timer
+		state.watch_timer = nil
+		pcall(function()
+			handle:cancel()
+		end)
+	end
+end
+
+local function reload_from_disk(state: BlockState, cx: BlockCx, force: boolean): boolean
+	if state.stopped then
+		return false
+	end
+	if not tern.fs.exists(state.path) then
+		if force then
+			cx:toast("warning", "Reload failed", "File not found: " .. ColabCli.basename(state.path))
+		end
+		return false
+	end
+	local read_ok, raw = pcall(tern.fs.read, state.path, MAX_NOTEBOOK_BYTES)
+	if not read_ok or type(raw) ~= "string" then
+		if force then
+			cx:toast("warning", "Reload failed", tostring(raw))
+		end
+		return false
+	end
+	local hash = tern.sha256(raw)
+	if not force and (hash == state.disk_hash or hash == state.disk_conflict_hash) then
+		return false
+	end
+	if string.match(raw, "^%s*$") ~= nil then
+		if force then
+			cx:toast("warning", "Reload failed", "Notebook file is empty.")
+		end
+		return false
+	end
+	local dec_ok, decoded = pcall(tern.json.decode, raw)
+	if not dec_ok then
+		if force then
+			cx:toast("warning", "Reload failed", "Invalid notebook JSON: " .. tostring(decoded))
+		end
+		return false
+	end
+	local new_doc, nb_err = Notebook.decode(decoded, JSON_CODEC)
+	if new_doc == nil then
+		if force then
+			cx:toast("warning", "Reload failed", nb_err or "Invalid nbformat notebook.")
+		end
+		return false
+	end
+
+	if not force and (state.dirty or has_active_run(state)) then
+		state.disk_conflict_hash = hash
+		state.banner = {
+			kind = "warn",
+			text = "Notebook changed on disk (unsaved local changes or active run).",
+			action = "reload_from_disk",
+			action_label = "Reload from Disk",
+		}
+		cx:render()
+		return false
+	end
+
+	local reconciled = AgentPrompt.reconcile_reload(
+		state.doc,
+		new_doc,
+		state.selected_cell_id,
+		state.focused_cell_id
+	)
+	local had_read_error = state.read_error
+	state.doc = new_doc
+	state.disk_hash = hash
+	state.disk_conflict_hash = nil
+	state.dirty = false
+	state.read_error = false
+	state.last_deleted = nil
+
+	for cid in pairs(reconciled.changed_editor_ids) do
+		state.editors[cid] = nil
+	end
+
+	local surviving: { [string]: boolean } = {}
+	for _, cell in ipairs(new_doc.cells) do
+		surviving[cell.id] = true
+		local existing_run = state.cell_run_state[cell.id]
+		if existing_run ~= "running" and existing_run ~= "queued" then
+			if cell.cell_type == "code" and Notebook.has_error_output(cell.outputs) then
+				state.cell_run_state[cell.id] = "error"
+			elseif existing_run == "error" then
+				state.cell_run_state[cell.id] = "idle"
+			end
+		end
+	end
+	local removed_exec_ids: { [string]: boolean } = {}
+	for cid in pairs(state.cell_run_state) do
+		if not surviving[cid] then
+			removed_exec_ids[cid] = true
+		end
+	end
+	for cid in pairs(state.cell_pending_jobs) do
+		if not surviving[cid] then
+			removed_exec_ids[cid] = true
+		end
+	end
+	for cid in pairs(state.cell_running_job) do
+		if not surviving[cid] then
+			removed_exec_ids[cid] = true
+		end
+	end
+	for cid in pairs(state.pending_clear) do
+		if not surviving[cid] then
+			removed_exec_ids[cid] = true
+		end
+	end
+	for cid in pairs(removed_exec_ids) do
+		clear_cell_exec_tracking(state, cid)
+	end
+	for cid in pairs(state.md_editing) do
+		if not surviving[cid] then
+			state.md_editing[cid] = nil
+		end
+	end
+
+	if state.focused_cell_id ~= nil and not reconciled.keep_focus then
+		blur_editor(state, cx)
+	end
+	state.selected_cell_id = reconciled.selected_cell_id
+
+	if state.banner ~= nil and (state.banner.action == "reload_from_disk" or had_read_error) then
+		state.banner = nil
+	end
+	if not state.stopped then
+		cx:toast("info", "Reloaded from disk", ColabCli.basename(state.path))
+		cx:render()
+	end
+	return true
+end
+
+local function schedule_disk_watch(state: BlockState)
+	cancel_disk_watch(state)
+	if state.stopped then
+		return
+	end
+	local handle: TimerHandle? = nil
+	handle = tern.timer(DISK_WATCH_INTERVAL_MS, function()
+		if state.watch_timer == handle then
+			state.watch_timer = nil
+		end
+		if state.stopped then
+			return
+		end
+		local ok, err = pcall(reload_from_disk, state, state.cx, false)
+		if not ok and tern.log and tern.log.warn then
+			tern.log.warn("disk watch reload failed: " .. tostring(err))
+		end
+		schedule_disk_watch(state)
+	end)
+	state.watch_timer = handle
+end
+
+local function export_agent_images(state: BlockState, target_cell_id: string?): { AgentPrompt.ExportedImage }
+	local exported: { AgentPrompt.ExportedImage } = {}
+	local candidates: { { index: number, cell: Notebook.Cell } } = {}
+	if target_cell_id ~= nil and target_cell_id ~= "" then
+		local cell, idx = Notebook.find_cell(state.doc, target_cell_id)
+		if cell ~= nil and idx ~= nil then
+			table.insert(candidates, { index = idx, cell = cell })
+		end
+	else
+		for i = #state.doc.cells, 1, -1 do
+			table.insert(candidates, { index = i, cell = state.doc.cells[i] })
+		end
+	end
+
+	local img_dir = ColabCli.join_path(tern.plugin.data, "agent-images")
+	local dir_ready = false
+
+	for _, entry in ipairs(candidates) do
+		if #exported >= MAX_AGENT_IMAGES then
+			break
+		end
+		local cell = entry.cell
+		if cell.cell_type == "code" then
+			for _, out in ipairs(cell.outputs) do
+				if #exported >= MAX_AGENT_IMAGES then
+					break
+				end
+				if (out.output_type == "display_data" or out.output_type == "execute_result") and out.data ~= nil then
+					for _, spec in ipairs(EXPORT_IMAGE_SPECS) do
+						local b64 = out.data[spec.mime]
+						if type(b64) == "string" and b64 ~= "" then
+							local approx_bytes = math.floor((#b64 * 3) / 4)
+							if approx_bytes <= MAX_EXPORT_IMAGE_BYTES + 16 then
+								local dec_ok, decoded = pcall(tern.base64.decode, b64)
+								if dec_ok and type(decoded) == "string" and #decoded <= MAX_EXPORT_IMAGE_BYTES then
+									if not dir_ready then
+										pcall(tern.fs.mkdir, img_dir)
+										dir_ready = true
+									end
+									local digest = string.sub(tern.sha256(decoded), 1, 12)
+									local filename = string.format("cell-%d-%s.%s", entry.index, digest, spec.ext)
+									local out_path = ColabCli.join_path(img_dir, filename)
+									local write_ok = pcall(tern.fs.write, out_path, decoded)
+									if write_ok then
+										table.insert(exported, {
+											cell_index = entry.index,
+											cell_id = cell.id,
+											path = out_path,
+										})
+									end
+								end
+							end
+							break
+						end
+					end
+				end
+			end
+		end
+	end
+
+	if target_cell_id == nil and #exported > 1 then
+		local reversed: { AgentPrompt.ExportedImage } = {}
+		for i = #exported, 1, -1 do
+			table.insert(reversed, exported[i])
+		end
+		return reversed
+	end
+	return exported
 end
 
 local function sync_block_status(state: BlockState)
@@ -445,13 +740,6 @@ local function remove_pending_job(state: BlockState, cell_id: string, job_id: st
 		return 0
 	end
 	return #list
-end
-
-local function clear_cell_exec_tracking(state: BlockState, cell_id: string)
-	state.cell_run_state[cell_id] = nil
-	state.cell_pending_jobs[cell_id] = nil
-	state.cell_running_job[cell_id] = nil
-	state.pending_clear[cell_id] = nil
 end
 
 local function detach_current_session(state: BlockState)
@@ -1034,35 +1322,36 @@ local function resolve_initial_path(cx: BlockCx, arg_path: string?, saved_path: 
 	return ColabCli.join_path(base, "untitled.ipynb")
 end
 
-local function load_notebook_file(path: string): (Notebook.NotebookDoc, boolean, View.BannerState?)
+local function load_notebook_file(path: string): (Notebook.NotebookDoc, boolean, View.BannerState?, string?)
 	if not tern.fs.exists(path) then
-		return Notebook.new_empty(JSON_CODEC), false, nil
+		return Notebook.new_empty(JSON_CODEC), false, nil, nil
 	end
-	local read_ok, raw = pcall(tern.fs.read, path)
+	local read_ok, raw = pcall(tern.fs.read, path, MAX_NOTEBOOK_BYTES)
 	if not read_ok or type(raw) ~= "string" then
 		return Notebook.new_empty(JSON_CODEC), true, {
 			kind = "error",
 			text = "Could not read notebook: " .. tostring(raw),
-		}
+		}, nil
 	end
+	local disk_hash = tern.sha256(raw)
 	if string.match(raw, "^%s*$") ~= nil then
-		return Notebook.new_empty(JSON_CODEC), false, nil
+		return Notebook.new_empty(JSON_CODEC), false, nil, disk_hash
 	end
 	local dec_ok, decoded = pcall(tern.json.decode, raw)
 	if not dec_ok then
 		return Notebook.new_empty(JSON_CODEC), true, {
 			kind = "error",
 			text = "Invalid notebook JSON: " .. tostring(decoded),
-		}
+		}, disk_hash
 	end
 	local doc, nb_err = Notebook.decode(decoded, JSON_CODEC)
 	if doc == nil then
 		return Notebook.new_empty(JSON_CODEC), true, {
 			kind = "error",
 			text = nb_err or "Invalid nbformat notebook.",
-		}
+		}, disk_hash
 	end
-	return doc, false, nil
+	return doc, false, nil, disk_hash
 end
 
 local notebook_block: BlockDef<BlockState> = {
@@ -1079,7 +1368,7 @@ local notebook_block: BlockDef<BlockState> = {
 			else nil
 
 		local path = resolve_initial_path(cx, args[1], saved_path)
-		local doc, read_error, load_banner = load_notebook_file(path)
+		local doc, read_error, load_banner, disk_hash = load_notebook_file(path)
 
 		local selected_id: string? = nil
 		if saved_selected ~= nil and Notebook.find_cell(doc, saved_selected) ~= nil then
@@ -1093,6 +1382,9 @@ local notebook_block: BlockDef<BlockState> = {
 			cx = cx,
 			path = path,
 			doc = doc,
+			disk_hash = disk_hash,
+			disk_conflict_hash = nil,
+			watch_timer = nil,
 			dirty = false,
 			read_error = read_error,
 			stopped = false,
@@ -1122,6 +1414,7 @@ local notebook_block: BlockDef<BlockState> = {
 
 		panes_by_id[cx.pane] = state
 		ensure_binaries(nil)
+		schedule_disk_watch(state)
 
 		if saved_session ~= nil then
 			attach_session(state, saved_session)
@@ -1154,7 +1447,7 @@ local notebook_block: BlockDef<BlockState> = {
 		local no_mod = not key.ctrl and not key.meta and not key.alt
 
 		if primary and not key.shift and key.name == "s" then
-			save_notebook(state, true)
+			save_notebook(state, true, true)
 			return true
 		end
 
@@ -1369,7 +1662,9 @@ local notebook_block: BlockDef<BlockState> = {
 					cx:toast("info", "No Colab session", "Attach to a session first.")
 				end
 			elseif ipc_action == "save" then
-				save_notebook(state, true)
+				save_notebook(state, true, true)
+			elseif ipc_action == "reload_disk" then
+				reload_from_disk(state, cx, true)
 			elseif ipc_action == "retry_bridge" then
 				if state.sub ~= nil and state.sub.active then
 					state.banner = nil
@@ -1430,7 +1725,19 @@ local notebook_block: BlockDef<BlockState> = {
 				executor:restart(state.sub)
 			end
 		elseif act == "save" then
-			save_notebook(state, true)
+			save_notebook(state, true, true)
+		elseif act == "reload_from_disk" then
+			reload_from_disk(state, cx, true)
+		elseif act == "ask_agent" then
+			cx:open(Ipc.encode_link("ask_agent", {
+				pane = tostring(state.pane),
+			}))
+		elseif act == "ask_cell" and val ~= nil then
+			state.selected_cell_id = val
+			cx:open(Ipc.encode_link("ask_agent", {
+				pane = tostring(state.pane),
+				cell = val,
+			}))
 		elseif act == "add_code" then
 			local created = Notebook.insert_cell(state.doc, nil, "code", false)
 			state.dirty = true
@@ -1509,6 +1816,7 @@ local notebook_block: BlockDef<BlockState> = {
 
 	unmount = function(state: BlockState, _cx: BlockCx)
 		state.stopped = true
+		cancel_disk_watch(state)
 		if state.dirty and not state.read_error then
 			save_notebook(state, false)
 		end
@@ -1523,6 +1831,10 @@ local notebook_block: BlockDef<BlockState> = {
 tern.block.define("notebook", notebook_block)
 
 tern.on("unload", function()
+	for _, st in pairs(panes_by_id) do
+		st.stopped = true
+		cancel_disk_watch(st)
+	end
 	executor:shutdown_all()
 end)
 
@@ -1693,6 +2005,76 @@ tern.on("message", function(ev: HostMessage, _cx: EffectCx)
 				ev:reply({ ok = false, detail = detail })
 			end
 		end)
+		return nil
+	end
+
+	if op == "prepare_agent_context" then
+		local pane_id = tonumber(req.pane)
+		local st = if pane_id ~= nil then panes_by_id[pane_id] else nil
+		if st == nil or st.stopped then
+			ev:reply({ ok = false, detail = "Notebook pane not found." })
+			return nil
+		end
+		local target_cell_id: string? = nil
+		if req.cell_id == "__selected__" then
+			target_cell_id = st.focused_cell_id or st.selected_cell_id
+		elseif type(req.cell_id) == "string" and req.cell_id ~= "" then
+			target_cell_id = req.cell_id :: string
+		end
+		if target_cell_id ~= nil and Notebook.find_cell(st.doc, target_cell_id) == nil then
+			target_cell_id = nil
+		end
+		if st.dirty and not st.read_error then
+			save_notebook(st, false)
+		end
+		local imgs = export_agent_images(st, target_cell_id)
+
+		local function reply_context()
+			if st.stopped then
+				ev:reply({ ok = false, detail = "Notebook pane closed." })
+				return
+			end
+			local prompt = AgentPrompt.build_prompt({
+				notebook_path = st.path,
+				session = st.session,
+				doc = st.doc,
+				cell_id = target_cell_id,
+				exported_images = imgs,
+				python_bin = resolved_python_bin,
+				agent_script = AGENT_SCRIPT,
+			})
+			local mcp_cmd = AgentPrompt.build_mcp_cli_command(resolved_python_bin, AGENT_SCRIPT)
+			ev:reply({
+				ok = true,
+				notebook = st.path,
+				cwd = ColabCli.dirname(st.path),
+				session = st.session,
+				prompt = prompt,
+				mcp_command = mcp_cmd,
+				image_count = #imgs,
+			})
+		end
+
+		if resolved_python_bin ~= nil or bins_resolved then
+			reply_context()
+		else
+			ensure_binaries(reply_context)
+		end
+		return nil
+	end
+
+	if op == "get_mcp_command" then
+		local function reply_cmd()
+			ev:reply({
+				ok = true,
+				command = AgentPrompt.build_mcp_cli_command(resolved_python_bin, AGENT_SCRIPT),
+			})
+		end
+		if resolved_python_bin ~= nil or bins_resolved then
+			reply_cmd()
+		else
+			ensure_binaries(reply_cmd)
+		end
 		return nil
 	end
 
