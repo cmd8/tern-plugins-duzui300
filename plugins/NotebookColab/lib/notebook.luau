@@ -119,6 +119,12 @@ end
 
 local function clone_value(v: any, codec: JsonCodec?): any
 	if is_null(v, codec) then
+		if v == nil then
+			return nil
+		end
+		if codec ~= nil and codec.null ~= nil then
+			return codec.null
+		end
 		return v
 	end
 	if type(v) ~= "table" then
@@ -126,6 +132,8 @@ local function clone_value(v: any, codec: JsonCodec?): any
 	end
 	local tbl = v :: { [any]: any }
 	if next(tbl) == nil then
+		-- tern.json.array sets __metatable = true, so getmetatable returns a boolean;
+		-- re-tag empty arrays through codec.array instead of copying the metatable.
 		if getmetatable(tbl) ~= nil and codec ~= nil and codec.array ~= nil then
 			return codec.array({})
 		end
@@ -570,6 +578,60 @@ function Notebook.encode(doc: NotebookDoc, codec: JsonCodec): any
 	root.metadata = clone_table(doc.metadata, codec)
 	root.cells = codec.array(encoded_cells)
 	return root
+end
+
+local function clone_output(out: OutputItem, codec: JsonCodec?): OutputItem
+	return {
+		output_type = out.output_type,
+		name = out.name,
+		text = out.text,
+		text_shape = out.text_shape,
+		data = if out.data ~= nil and not is_null(out.data, codec) then clone_table(out.data, codec) else nil,
+		metadata = if out.metadata ~= nil and not is_null(out.metadata, codec)
+			then clone_table(out.metadata, codec)
+			else nil,
+		execution_count = out.execution_count,
+		ename = out.ename,
+		evalue = out.evalue,
+		traceback = if out.traceback ~= nil and not is_null(out.traceback, codec)
+			then clone_string_array(out.traceback)
+			else nil,
+		display_id = out.display_id,
+		transient = if out.transient ~= nil and not is_null(out.transient, codec)
+			then clone_table(out.transient, codec)
+			else nil,
+		raw = if out.raw ~= nil and not is_null(out.raw, codec) then clone_table(out.raw, codec) else nil,
+	}
+end
+
+function Notebook.clone_doc(doc: NotebookDoc, codec: JsonCodec?): NotebookDoc
+	local cells: { Cell } = {}
+	for i, cell in ipairs(doc.cells) do
+		local outputs: { OutputItem } = {}
+		for j, out in ipairs(cell.outputs) do
+			outputs[j] = clone_output(out, codec)
+		end
+		cells[i] = {
+			id = cell.id,
+			has_disk_id = cell.has_disk_id,
+			cell_type = cell.cell_type,
+			source = cell.source,
+			source_shape = cell.source_shape,
+			metadata = clone_table(cell.metadata, codec),
+			execution_count = cell.execution_count,
+			outputs = outputs,
+			raw = if cell.raw ~= nil and not is_null(cell.raw, codec) then clone_table(cell.raw, codec) else nil,
+		}
+	end
+	return {
+		nbformat = doc.nbformat,
+		nbformat_minor = doc.nbformat_minor,
+		metadata = clone_table(doc.metadata, codec),
+		cells = cells,
+		next_exec_count = doc.next_exec_count,
+		next_cell_seq = doc.next_cell_seq,
+		raw = if doc.raw ~= nil and not is_null(doc.raw, codec) then clone_table(doc.raw, codec) else nil,
+	}
 end
 
 function Notebook.encode_single_cell(code: string, codec: JsonCodec): any

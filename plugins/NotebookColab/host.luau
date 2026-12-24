@@ -7,6 +7,7 @@ local Ipc = require("./lib/ipc")
 local Executor = require("./lib/executor")
 local View = require("./lib/view")
 local AgentPrompt = require("./lib/agent_prompt")
+local CopilotLink = require("./lib/copilot_link")
 
 type BlockState = {
 	pane: number,
@@ -44,7 +45,7 @@ type BlockState = {
 	collapsed_outputs: { [string]: boolean },
 	cell_started_at: { [string]: number },
 	cell_duration_ms: { [string]: number },
-	copilot_alive: boolean,
+	copilot: CopilotLink.CopilotStatus,
 	blob_cache: { [string]: string },
 	banner: View.BannerState?,
 	last_deleted: { cell: Notebook.Cell, index: number }?,
@@ -64,47 +65,6 @@ local JSON_CODEC: Notebook.JsonCodec = {
 		return v == tern.json.null
 	end,
 }
-
-local function clone_deep(v: any): any
-	if type(v) ~= "table" or v == tern.json.null then
-		return v
-	end
-	local copy: { [any]: any } = {}
-	for k, val in pairs(v :: { [any]: any }) do
-		copy[k] = clone_deep(val)
-	end
-	local mt = getmetatable(v :: any)
-	if mt ~= nil then
-		setmetatable(copy, mt)
-	end
-	return copy
-end
-
-local function clone_doc_snapshot(doc: Notebook.NotebookDoc): Notebook.NotebookDoc
-	local cells: { Notebook.Cell } = {}
-	for i, cell in ipairs(doc.cells) do
-		cells[i] = {
-			id = cell.id,
-			has_disk_id = cell.has_disk_id,
-			cell_type = cell.cell_type,
-			source = cell.source,
-			source_shape = cell.source_shape,
-			metadata = clone_deep(cell.metadata),
-			execution_count = cell.execution_count,
-			outputs = clone_deep(cell.outputs),
-			raw = clone_deep(cell.raw),
-		}
-	end
-	return {
-		nbformat = doc.nbformat,
-		nbformat_minor = doc.nbformat_minor,
-		metadata = clone_deep(doc.metadata),
-		cells = cells,
-		next_exec_count = doc.next_exec_count,
-		next_cell_seq = doc.next_cell_seq,
-		raw = clone_deep(doc.raw),
-	}
-end
 
 local BRIDGE_SCRIPT = ColabCli.join_path(tern.plugin.dir, "scripts/colab_bridge.py")
 local AGENT_SCRIPT = ColabCli.join_path(tern.plugin.dir, "scripts/nb_agent.py")
@@ -465,7 +425,7 @@ local function save_notebook(
 		end
 		return false
 	end
-	state.base_doc = clone_doc_snapshot(doc_to_save)
+	state.base_doc = Notebook.clone_doc(doc_to_save, JSON_CODEC)
 	state.disk_hash = tern.sha256(payload)
 	state.disk_conflict_hash = nil
 	state.deferred_reload_hash = nil
@@ -657,7 +617,7 @@ local function reload_from_disk(state: BlockState, cx: BlockCx, force: boolean):
 		end
 
 		if #res.changed_list > 0 then
-			state.pre_agent_doc = clone_doc_snapshot(state.doc)
+			state.pre_agent_doc = Notebook.clone_doc(state.doc, JSON_CODEC)
 			state.agent_changes = res.agent_changes
 			state.agent_changed_list = res.changed_list
 		else
@@ -672,7 +632,7 @@ local function reload_from_disk(state: BlockState, cx: BlockCx, force: boolean):
 
 	local had_read_error = state.read_error
 	state.doc = next_doc
-	state.base_doc = clone_doc_snapshot(new_doc)
+	state.base_doc = Notebook.clone_doc(new_doc, JSON_CODEC)
 	state.disk_hash = hash
 	state.disk_conflict_hash = nil
 	state.dirty = next_dirty
@@ -1396,7 +1356,7 @@ local function undo_agent_edit(state: BlockState, cx: BlockCx)
 	if prev == nil then
 		return
 	end
-	local reverted = clone_doc_snapshot(prev)
+	local reverted = Notebook.clone_doc(prev, JSON_CODEC)
 	if not save_notebook(state, false, false, reverted) then
 		return
 	end
@@ -1680,7 +1640,7 @@ local notebook_block: BlockDef<BlockState> = {
 			cx = cx,
 			path = path,
 			doc = doc,
-			base_doc = clone_doc_snapshot(doc),
+			base_doc = Notebook.clone_doc(doc, JSON_CODEC),
 			pre_agent_doc = nil,
 			agent_changes = {},
 			agent_changed_list = {},
@@ -1711,7 +1671,7 @@ local notebook_block: BlockDef<BlockState> = {
 			collapsed_outputs = {},
 			cell_started_at = {},
 			cell_duration_ms = {},
-			copilot_alive = false,
+			copilot = CopilotLink.build_status(nil, 0),
 			blob_cache = {},
 			banner = load_banner,
 			last_deleted = nil,
@@ -1963,8 +1923,36 @@ local notebook_block: BlockDef<BlockState> = {
 					run_or_render_cell(state, cx, target, false)
 				end
 			elseif ipc_action == "copilot_status" then
-				state.copilot_alive = payload.alive == true
-				cx:render()
+				local st_val = payload.state
+				local norm_state: CopilotLink.CopilotAgentState = if st_val == "idle"
+						or st_val == "working"
+						or st_val == "waiting_input"
+					then st_val
+					else (if payload.alive == true then "idle" else "disconnected")
+				local next_copilot: CopilotLink.CopilotStatus = {
+					alive = payload.alive == true,
+					pane = if type(payload.pane) == "number" then payload.pane else nil,
+					agent_name = if type(payload.agent_name) == "string" and payload.agent_name ~= ""
+						then payload.agent_name
+						else nil,
+					title = if type(payload.title) == "string" and payload.title ~= "" then payload.title else nil,
+					state = norm_state,
+					queued = if type(payload.queued) == "number" and payload.queued > 0
+						then math.floor(payload.queued)
+						else 0,
+				}
+				local prev = state.copilot
+				if
+					prev.alive ~= next_copilot.alive
+					or prev.pane ~= next_copilot.pane
+					or prev.agent_name ~= next_copilot.agent_name
+					or prev.title ~= next_copilot.title
+					or prev.state ~= next_copilot.state
+					or prev.queued ~= next_copilot.queued
+				then
+					state.copilot = next_copilot
+					cx:render()
+				end
 			elseif ipc_action == "restart_kernel" then
 				if state.sub ~= nil and state.sub.active then
 					executor:restart(state.sub)
@@ -2066,11 +2054,37 @@ local notebook_block: BlockDef<BlockState> = {
 				pane = tostring(state.pane),
 				intent = "ask",
 			}))
-		elseif act == "ask_claude" then
+		elseif act == "pick_agent" then
+			cx:open(Ipc.encode_link("pick_agent", {
+				pane = tostring(state.pane),
+			}))
+		elseif act == "focus_agent" then
+			cx:open(Ipc.encode_link("focus_agent", {
+				pane = tostring(state.pane),
+			}))
+		elseif act == "interrupt_agent" then
+			cx:open(Ipc.encode_link("interrupt_agent", {
+				pane = tostring(state.pane),
+			}))
+		elseif act == "clear_agent_queue" then
+			cx:open(Ipc.encode_link("clear_agent_queue", {
+				pane = tostring(state.pane),
+			}))
+		elseif act == "send_summary" then
+			cx:open(Ipc.encode_link("ask_agent", {
+				pane = tostring(state.pane),
+				intent = "general",
+				direct = "1",
+			}))
+		elseif act == "new_agent_split" then
 			cx:open(Ipc.encode_link("ask_agent", {
 				pane = tostring(state.pane),
 				intent = "ask",
-				command = "claude",
+				new_split = "1",
+			}))
+		elseif act == "pick_acp_preset" then
+			cx:open(Ipc.encode_link("pick_acp_preset", {
+				pane = tostring(state.pane),
 			}))
 		elseif act == "ask_cell" and val ~= nil then
 			state.selected_cell_id = val
@@ -2408,8 +2422,14 @@ tern.on("message", function(ev: HostMessage, _cx: EffectCx)
 		elseif type(req.cell_id) == "string" and req.cell_id ~= "" then
 			target_cell_id = req.cell_id :: string
 		end
-		if target_cell_id ~= nil and Notebook.find_cell(st.doc, target_cell_id) == nil then
-			target_cell_id = nil
+		local target_cell_index: number? = nil
+		if target_cell_id ~= nil then
+			local found_cell, found_idx = Notebook.find_cell(st.doc, target_cell_id)
+			if found_cell == nil then
+				target_cell_id = nil
+			else
+				target_cell_index = found_idx
+			end
 		end
 		if st.dirty and not st.read_error then
 			save_notebook(st, false)
@@ -2451,6 +2471,7 @@ tern.on("message", function(ev: HostMessage, _cx: EffectCx)
 				notebook = st.path,
 				cwd = ColabCli.dirname(st.path),
 				session = st.session,
+				cell_index = target_cell_index,
 				prompt = prompt,
 				mcp_command = mcp_cmd,
 				image_count = #imgs,

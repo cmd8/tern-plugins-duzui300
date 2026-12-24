@@ -47,8 +47,8 @@ Opening any `.ipynb` file from the Files pane, command palette, drag-and-drop, o
 - **Full nbformat 4.x fidelity.** Opens and saves `.ipynb` files while preserving unknown top-level, cell, and output keys, source formatting, and existing disk cell IDs.
 - **Streaming remote execution.** Shares one persistent bridge process and FIFO execution queue per Colab session across multiple open notebook panes, routing `stdout`, `stderr`, ANSI text, Markdown, tracebacks, and inline PNG/JPEG/GIF/WebP images strictly to the owning pane.
 - **Cell-level 3-way merge and Copilot provenance.** External Agent edits to disjoint cells merge seamlessly without interrupting local editing (edits arriving during an active run are deferred and auto-merged as soon as execution completes). A contextual Copilot strip summarizes edited, added, ran, or removed cells with one-click **Jump**, **Run Changed** (edited/added code cells), and conflict-safe **Undo**.
-- **Intent-guided Agent Copilot.** Toolbar **Copilot** and cell **Ask…** prompt for an optional instruction before dispatching to a split Agent pane. Failing cells include a one-click **Fix with Agent** action with traceback and upstream executed cell context; plots and rich results include one-click **Analyze**.
-- **Palette commands (`Colab Notebook: ...`).** Run all, above, or below selected cell; pick, create, or stop sessions; interrupt or restart the kernel; save or reload from disk; ask an Agent or Claude Code split; copy the MCP command; and retry the streaming bridge.
+- **Single-pane ACP Agent Copilot.** Defaults to Tern's native ACP split (`tern acp claude`, configurable via **Default ACP agent…**). Each notebook stays bound to one persistent Agent pane, auto-attaching any live ACP pane already open in the same tab so **Analyze**, **Fix with Agent**, **Send notebook summary**, and **Ask…** route there without spawning duplicates. Prompts sent while the connected agent is working queue automatically and flush when it becomes idle.
+- **Palette commands (`Colab Notebook: ...`).** Run all, above, or below selected cell; pick, create, or stop sessions; interrupt or restart the kernel; save or reload from disk; ask an Agent, send a notebook summary, connect or switch agents, focus the connected Agent, pick the default ACP preset, or open a new ACP split; copy the MCP command; and retry the streaming bridge.
 
 ## Keyboard Shortcuts
 
@@ -75,14 +75,14 @@ Opening any `.ipynb` file from the Files pane, command palette, drag-and-drop, o
 | `x` | Delete cell (with Undo banner) |
 | `u` | Undo last cell deletion |
 
-## Agent Integration (Claude Code / Codex)
+## Agent Integration (Tern ACP)
 
-### Guided Ask, Fix with Agent, and Analyze
+### Persistent ACP Copilot, Auto-Attach, and Busy Queuing
 
-- **Copilot** (toolbar) or **Ask…** (selected cell) opens a quick instruction prompt (press Enter blank for a general review/fix, or Esc to cancel) before sending grounded notebook context to a split Agent pane via Tern's `cx.agents` API.
-- **Fix with Agent** on any cell error output skips the prompt and sends the traceback plus recent upstream executed cells immediately.
-- **Analyze** on plots and rich results skips the prompt and exports up to 4 rendered plot images (`PNG`/`JPEG`/`GIF`/`WebP`) so multimodal agents can inspect figures directly.
-- The toolbar **Copilot** button and bottom status bar reflect live split-pane status (`Copilot · Live`).
+- **Default Tern ACP split.** New Agent splits launch `tern acp claude` by default. Open **Default ACP agent…** from the toolbar `…` menu (or the command palette) to choose Claude Code, Codex, Antigravity, GitHub Copilot, Mistral Vibe, or Tern's default `settings.agent_command`.
+- **One persistent Agent pane per notebook.** Opening a notebook automatically attaches to any live ACP Agent pane already open in the same tab. **Copilot**, **Ask…**, **Send notebook summary**, **Fix with Agent** (traceback plus upstream executed cells), and **Analyze** (up to 4 exported `PNG`/`JPEG`/`GIF`/`WebP` figures) route prompts to that bound pane via `cx.agents:try_ask` instead of spawning duplicate splits.
+- **Automatic busy prompt queue.** If you click **Analyze**, **Fix with Agent**, or **Ask…** while the connected Agent is mid-turn, the prompt queues (up to 8 entries) and flushes automatically as soon as the Agent returns to idle.
+- **Live companion controls.** The toolbar **Copilot** button and bottom status dock display live agent name, state (`Live`, `Working`, `Input`), and queued prompt count. Click the dock badge to jump straight to the connected Agent pane, or use the toolbar `…` menu for **Connect / Switch Agent…**, **Focus**, **Interrupt**, **Send notebook summary**, **Clear queued prompts**, and **Open new ACP split…**.
 
 ### Automatic 3-way merge and Undo Agent Edit
 
@@ -128,6 +128,7 @@ Run the Luau unit tests with `lune` and the Python tests with `unittest`:
 
 ```sh
 lune run tests/notebook_spec.luau
+lune run tests/copilot_link_spec.luau
 lune run tests/executor_spec.luau
 lune run tests/agent_prompt_spec.luau
 python -B -m unittest discover -s tests -p "test_*.py"

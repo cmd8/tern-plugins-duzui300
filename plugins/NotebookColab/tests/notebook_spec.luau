@@ -1012,6 +1012,193 @@ test("ipc: parse_link strips fragment and trailing slashes and rejects empty act
 	assert_eq(Ipc.parse_link("tern-notebook-colab://%2F"), nil, "rejects encoded slash-only action")
 end)
 
+test("notebook: clone_doc handles protected-metatable arrays across decode, clone, mutate, and encode", function()
+	local PROTECTED_MT = { __metatable = true }
+	local PROTECTED_NULL = newproxy(false)
+	local protected_codec: Notebook.JsonCodec = {
+		array = function(t: { any }?): any
+			local copy: { any } = {}
+			if t ~= nil then
+				for i = 1, #t do
+					copy[i] = t[i]
+				end
+			end
+			return setmetatable(copy, PROTECTED_MT)
+		end,
+		null = PROTECTED_NULL,
+		is_null = function(v: any): boolean
+			return v == PROTECTED_NULL
+		end,
+	}
+
+	local sample_empty = protected_codec.array({})
+	assert_eq(getmetatable(sample_empty), true, "protected array reports boolean metatable")
+
+	local raw_nb = {
+		nbformat = 4,
+		nbformat_minor = 5,
+		metadata = {
+			empty_arr = protected_codec.array({}),
+			empty_obj = {},
+			nullable = PROTECTED_NULL,
+			nested = { items = protected_codec.array({ "a", PROTECTED_NULL, "b" }) },
+		},
+		extra_root = {
+			flags = protected_codec.array({}),
+			scores = protected_codec.array({ 1, 2 }),
+			missing = PROTECTED_NULL,
+		},
+		cells = protected_codec.array({
+			{
+				id = "c-code",
+				cell_type = "code",
+				source = protected_codec.array({ "x = 1\n", "x" }),
+				execution_count = 2,
+				metadata = {
+					tags = protected_codec.array({}),
+					labels = protected_codec.array({ "train", "gpu" }),
+					config = {},
+					sentinel = PROTECTED_NULL,
+				},
+				custom_cell = {
+					history = protected_codec.array({}),
+					note = "orig",
+				},
+				outputs = protected_codec.array({
+					{
+						output_type = "stream",
+						name = "stdout",
+						text = protected_codec.array({ "hello\n" }),
+						extra_stream = protected_codec.array({ "s1" }),
+					},
+					{
+						output_type = "display_data",
+						data = {
+							["text/plain"] = "widget",
+							["application/json"] = {
+								empty = protected_codec.array({}),
+								values = protected_codec.array({ 10, PROTECTED_NULL }),
+							},
+						},
+						metadata = {
+							hints = protected_codec.array({}),
+							width = 320,
+						},
+						transient = {
+							display_id = "disp-1",
+							extra_list = protected_codec.array({ "t1" }),
+						},
+						extra_disp = { k = "v" },
+					},
+					{
+						output_type = "execute_result",
+						execution_count = 2,
+						data = { ["text/plain"] = "1" },
+						metadata = {},
+					},
+					{
+						output_type = "error",
+						ename = "ValueError",
+						evalue = "bad",
+						traceback = protected_codec.array({ "tb1", "tb2" }),
+						extra_err = protected_codec.array({}),
+					},
+				}),
+			},
+		}),
+	}
+
+	local doc, err = Notebook.decode(raw_nb, protected_codec)
+	assert_eq(err, nil, "decode with protected codec succeeds")
+	assert_true(doc ~= nil, "decoded doc present")
+	local orig = doc :: Notebook.NotebookDoc
+
+	local cloned = Notebook.clone_doc(orig, protected_codec)
+	assert_eq(cloned.nbformat, orig.nbformat, "cloned nbformat")
+	assert_eq(cloned.nbformat_minor, orig.nbformat_minor, "cloned nbformat_minor")
+	assert_eq(cloned.next_exec_count, orig.next_exec_count, "cloned next_exec_count")
+	assert_eq(cloned.next_cell_seq, orig.next_cell_seq, "cloned next_cell_seq")
+	assert_eq(#cloned.cells, 1, "cloned cell count")
+	assert_eq(getmetatable(cloned.metadata.empty_arr), true, "cloned root empty array stays tagged")
+	assert_eq(getmetatable(cloned.metadata.empty_obj), nil, "cloned root empty object stays untagged")
+	assert_eq(cloned.metadata.nullable, PROTECTED_NULL, "cloned root null preserved")
+	assert_eq(getmetatable(cloned.cells[1].metadata.tags), true, "cloned cell tags empty array stays tagged")
+	assert_eq(getmetatable(cloned.cells[1].metadata.config), nil, "cloned cell empty object stays untagged")
+	assert_eq(cloned.cells[1].metadata.sentinel, PROTECTED_NULL, "cloned cell null preserved")
+	assert_eq(cloned.cells[1].outputs[1].text_shape, "lines", "cloned stream text_shape preserved")
+	assert_eq(cloned.cells[1].outputs[2].display_id, "disp-1", "cloned display_id preserved")
+	assert_eq(cloned.cells[1].outputs[3].execution_count, 2, "cloned execute_result execution_count preserved")
+	assert_eq(cloned.cells[1].outputs[4].ename, "ValueError", "cloned error ename preserved")
+	assert_eq(cloned.cells[1].outputs[4].evalue, "bad", "cloned error evalue preserved")
+
+	cloned.metadata.nested.items[1] = "mutated"
+	cloned.metadata.empty_arr[1] = "added"
+	if cloned.raw ~= nil then
+		cloned.raw.extra_root.scores[1] = 999
+		cloned.raw.extra_root.flags[1] = "flagged"
+	end
+	cloned.cells[1].metadata.tags[1] = "mutated-tag"
+	cloned.cells[1].metadata.labels[1] = "mutated-label"
+	if cloned.cells[1].raw ~= nil then
+		cloned.cells[1].raw.custom_cell.note = "changed"
+		cloned.cells[1].raw.custom_cell.history[1] = "h1"
+	end
+	if cloned.cells[1].outputs[2].data ~= nil then
+		cloned.cells[1].outputs[2].data["application/json"].values[1] = 777
+		cloned.cells[1].outputs[2].data["application/json"].empty[1] = "x"
+	end
+	if cloned.cells[1].outputs[2].metadata ~= nil then
+		cloned.cells[1].outputs[2].metadata.width = 999
+	end
+	if cloned.cells[1].outputs[2].transient ~= nil then
+		cloned.cells[1].outputs[2].transient.extra_list[1] = "changed"
+	end
+	if cloned.cells[1].outputs[2].raw ~= nil then
+		cloned.cells[1].outputs[2].raw.extra_disp.k = "mutated"
+	end
+	if cloned.cells[1].outputs[4].traceback ~= nil then
+		cloned.cells[1].outputs[4].traceback[1] = "mutated-tb"
+	end
+
+	assert_eq(orig.metadata.nested.items[1], "a", "orig metadata nested array unaffected")
+	assert_eq(#orig.metadata.empty_arr, 0, "orig metadata empty array unaffected")
+	assert_eq(orig.raw and orig.raw.extra_root.scores[1], 1, "orig doc.raw array unaffected")
+	assert_eq(orig.raw and #orig.raw.extra_root.flags, 0, "orig doc.raw empty array unaffected")
+	assert_eq(#orig.cells[1].metadata.tags, 0, "orig cell.metadata.tags unaffected")
+	assert_eq(orig.cells[1].metadata.labels[1], "train", "orig cell.metadata.labels unaffected")
+	assert_eq(orig.cells[1].raw and orig.cells[1].raw.custom_cell.note, "orig", "orig cell.raw unaffected")
+	assert_eq(orig.cells[1].raw and #orig.cells[1].raw.custom_cell.history, 0, "orig cell.raw empty array unaffected")
+	assert_eq(
+		orig.cells[1].outputs[2].data and orig.cells[1].outputs[2].data["application/json"].values[1],
+		10,
+		"orig output data nested array unaffected"
+	)
+	assert_eq(
+		orig.cells[1].outputs[2].data and #orig.cells[1].outputs[2].data["application/json"].empty,
+		0,
+		"orig output data empty array unaffected"
+	)
+	assert_eq(orig.cells[1].outputs[2].metadata and orig.cells[1].outputs[2].metadata.width, 320, "orig output metadata unaffected")
+	assert_eq(
+		orig.cells[1].outputs[2].transient and orig.cells[1].outputs[2].transient.extra_list[1],
+		"t1",
+		"orig output transient unaffected"
+	)
+	assert_eq(orig.cells[1].outputs[2].raw and orig.cells[1].outputs[2].raw.extra_disp.k, "v", "orig output raw unaffected")
+	assert_eq(orig.cells[1].outputs[4].traceback and orig.cells[1].outputs[4].traceback[1], "tb1", "orig traceback unaffected")
+
+	local enc = Notebook.encode(orig, protected_codec)
+	assert_eq(getmetatable(enc.cells), true, "encoded cells protected array")
+	assert_eq(getmetatable(enc.cells[1].metadata.tags), true, "encoded cell tags protected empty array")
+	assert_eq(#enc.cells[1].metadata.tags, 0, "encoded cell tags stays empty")
+	assert_eq(getmetatable(enc.cells[1].outputs[4].traceback), true, "encoded traceback protected array")
+	assert_eq(enc.cells[1].outputs[4].traceback[1], "tb1", "encoded traceback intact")
+
+	local cloned_no_codec = Notebook.clone_doc(orig, nil)
+	cloned_no_codec.cells[1].metadata.tags[1] = "no-codec-tag"
+	assert_eq(#orig.cells[1].metadata.tags, 0, "clone_doc without codec still isolates nested tables")
+end)
+
 print(string.format("notebook_spec: %d passed, %d failed", passed, failed))
 if failed > 0 then
 	error("tests failed")

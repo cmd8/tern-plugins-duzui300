@@ -4,6 +4,7 @@ local Notebook = require("./notebook")
 local TextEdit = require("./textedit")
 local Executor = require("./executor")
 local AgentPrompt = require("./agent_prompt")
+local CopilotLink = require("./copilot_link")
 
 export type CellRunState = "idle" | "queued" | "running" | "error"
 
@@ -38,12 +39,13 @@ export type ViewState = {
 	collapsed_outputs: { [string]: boolean }?,
 	cell_started_at: { [string]: number }?,
 	cell_duration_ms: { [string]: number }?,
-	copilot_alive: boolean?,
+	copilot: CopilotLink.CopilotStatus?,
 	now_ms: number?,
 }
 
 local MAX_TEXT_DISPLAY_BYTES = 65536
 local MAX_IMAGE_DECODED_BYTES = 4 * 1024 * 1024
+local MAX_TOOLBAR_AGENT_CHARS = 16
 local IMAGE_MIMES = { "image/png", "image/jpeg", "image/gif", "image/webp" }
 
 local View = {}
@@ -77,6 +79,33 @@ local function truncate_for_display(text: string): (string, boolean, number)
 		return text, false, total
 	end
 	return string.sub(text, 1, MAX_TEXT_DISPLAY_BYTES), true, total
+end
+
+local function truncate_label(s: string, max_chars: number): string
+	if max_chars <= 0 then
+		return ""
+	end
+	local char_len = utf8.len(s)
+	if char_len == nil then
+		if #s <= max_chars then
+			return s
+		end
+		if max_chars == 1 then
+			return "…"
+		end
+		return string.sub(s, 1, max_chars - 1) .. "…"
+	end
+	if char_len <= max_chars then
+		return s
+	end
+	if max_chars == 1 then
+		return "…"
+	end
+	local cut_byte = utf8.offset(s, max_chars)
+	if cut_byte == nil then
+		return s
+	end
+	return string.sub(s, 1, cut_byte - 1) .. "…"
 end
 
 local function format_bytes(n: number): string
@@ -168,6 +197,9 @@ local function cell_has_analyzable_output(cell: Notebook.Cell): boolean
 	end
 	for _, out in ipairs(cell.outputs) do
 		if out.output_type == "execute_result" or out.output_type == "display_data" then
+			return true
+		end
+		if out.output_type == "stream" and type(out.text) == "string" and string.match(out.text, "%S") ~= nil then
 			return true
 		end
 	end
@@ -469,17 +501,16 @@ local function render_cell(
 	local agent_change = if state.agent_changes ~= nil then state.agent_changes[cell.id] else nil
 	local is_collapsed = state.collapsed_outputs ~= nil and state.collapsed_outputs[cell.id] == true
 	local has_error = run_state == "error" or (cell.cell_type == "code" and Notebook.has_error_output(cell.outputs))
-	local show_bar = is_selected or agent_change ~= nil
 
 	local roles: { string } = { "nb.cell" }
 	if is_markdown then
 		table.insert(roles, "nb.cell-markdown")
+		if not is_md_editing then
+			table.insert(roles, "nb.cell-md-preview")
+		end
 	end
 	if is_selected then
 		table.insert(roles, "nb.cell-selected")
-	end
-	if show_bar then
-		table.insert(roles, "nb.cell-has-bar")
 	end
 	if agent_change ~= nil then
 		table.insert(roles, "nb.cell-agent")
@@ -494,24 +525,70 @@ local function render_cell(
 
 	local gutter_children: { Node } = {}
 	if cell.cell_type == "code" then
+		local run_btn: Node
+		local exec_text: string
+		if run_state == "running" then
+			run_btn = ui.button("", {
+				key = "stop",
+				role = "nb.gutter-run",
+				icon = "stop",
+				size = "sm",
+				variant = "quiet",
+				tone = "error",
+				title = "Interrupt kernel",
+				actions = { click = "interrupt" },
+			})
+			exec_text = "[*]"
+		elseif run_state == "queued" then
+			run_btn = ui.button("", {
+				key = "cancel",
+				role = "nb.gutter-run",
+				icon = "x",
+				size = "sm",
+				variant = "quiet",
+				title = "Cancel queued run",
+				actions = { click = "cancel_cell=" .. cell.id },
+			})
+			exec_text = "[…]"
+		else
+			run_btn = ui.button("", {
+				key = "run",
+				role = "nb.gutter-run",
+				icon = "play",
+				size = "sm",
+				variant = "quiet",
+				title = "Run cell (Shift+Enter)",
+				actions = { click = "run_cell=" .. cell.id },
+			})
+			exec_text = if cell.execution_count ~= nil
+				then ("[" .. tostring(cell.execution_count) .. "]")
+				else "[ ]"
+		end
+
+		table.insert(
+			gutter_children,
+			ui.node("row", { key = "row", role = "nb.gutter-row" }, {
+				run_btn,
+				ui.node("text", {
+					key = "exec",
+					role = "nb.cell-exec-count",
+					text = exec_text,
+					actions = { click = "select_cell=" .. cell.id },
+				}),
+			})
+		)
+
 		if run_state == "running" then
 			local started = if state.cell_started_at ~= nil then state.cell_started_at[cell.id] else nil
 			local age_ms = if started ~= nil then math.max(0, now_ms - started) else 0
-			table.insert(gutter_children, ui.node("spinner", { key = "spin", style = "dots", tone = "accent" }))
-			table.insert(gutter_children, ui.node("elapsed", { key = "el", age = age_ms }))
-		elseif run_state == "queued" then
 			table.insert(
 				gutter_children,
-				ui.node("text", { key = "exec", role = "nb.cell-exec-count", text = "[…]" })
+				ui.node("row", { key = "meta", role = "nb.gutter-meta" }, {
+					ui.node("spinner", { key = "spin", style = "dots", tone = "accent" }),
+					ui.node("elapsed", { key = "el", age = age_ms }),
+				})
 			)
-		else
-			local exec_text = if cell.execution_count ~= nil
-				then ("[" .. tostring(cell.execution_count) .. "]")
-				else "[ ]"
-			table.insert(
-				gutter_children,
-				ui.node("text", { key = "exec", role = "nb.cell-exec-count", text = exec_text })
-			)
+		elseif run_state ~= "queued" then
 			local dur_ms = if state.cell_duration_ms ~= nil then state.cell_duration_ms[cell.id] else nil
 			if dur_ms ~= nil then
 				table.insert(gutter_children, ui.node("elapsed", { key = "dur", stopped = dur_ms }))
@@ -521,6 +598,12 @@ local function render_cell(
 		table.insert(
 			gutter_children,
 			ui.node("text", { key = "dot", role = "nb.gutter-dot", tone = "accent", text = "●" })
+		)
+	else
+		-- Tern omits empty col nodes; keep a space so non-code cells retain the 64px gutter alignment.
+		table.insert(
+			gutter_children,
+			ui.node("text", { key = "spacer", role = "nb.gutter-spacer", text = " " })
 		)
 	end
 
@@ -532,215 +615,166 @@ local function render_cell(
 
 	local main_children: { Node } = {}
 
-	if show_bar then
-		local bar_left: { Node } = {}
-		if agent_change ~= nil then
+	if agent_change ~= nil then
+		table.insert(
+			main_children,
+			ui.node("text", {
+				key = "provenance",
+				role = "nb.agent-tag",
+				text = agent_change_label(agent_change),
+			})
+		)
+	end
+
+	local float_tools: { Node } = {}
+	if cell.cell_type == "code" then
+		table.insert(
+			float_tools,
+			ui.button("Ask…", {
+				key = "ask",
+				icon = "sparkle",
+				size = "sm",
+				variant = "quiet",
+				title = "Ask Agent about this cell",
+				actions = { click = "ask_cell=" .. cell.id },
+			})
+		)
+		if idx > 1 then
 			table.insert(
-				bar_left,
-				ui.node("text", {
-					key = "provenance",
-					role = "nb.agent-tag",
-					text = agent_change_label(agent_change),
+				float_tools,
+				ui.button("", {
+					key = "up",
+					icon = "arrow-up",
+					size = "sm",
+					variant = "quiet",
+					title = "Move cell up",
+					actions = { click = "move_up=" .. cell.id },
 				})
 			)
 		end
-
-		local bar_children: { Node } = {
-			ui.node("row", { key = "left", role = "nb.cell-bar-left" }, bar_left),
-		}
-
-		if is_selected then
-			local tools: { Node } = {}
-			if cell.cell_type == "code" then
-				if run_state == "running" then
-					table.insert(
-						tools,
-						ui.button("Stop", {
-							key = "stop",
-							icon = "stop",
-							size = "sm",
-							variant = "danger",
-							title = "Interrupt running cell",
-							actions = { click = "interrupt" },
-						})
-					)
-				elseif run_state == "queued" then
-					table.insert(
-						tools,
-						ui.button("Cancel", {
-							key = "cancel",
-							icon = "x",
-							size = "sm",
-							variant = "quiet",
-							title = "Remove cell from queue",
-							actions = { click = "cancel_cell=" .. cell.id },
-						})
-					)
-				else
-					table.insert(
-						tools,
-						ui.button("Run", {
-							key = "run",
-							icon = "play",
-							size = "sm",
-							variant = "primary",
-							title = "Run cell (Shift+Enter)",
-							actions = { click = "run_cell=" .. cell.id },
-						})
-					)
-				end
-				table.insert(
-					tools,
-					ui.button("Ask…", {
-						key = "ask",
-						icon = "sparkle",
-						size = "sm",
-						variant = "quiet",
-						title = "Ask Agent about this cell",
-						actions = { click = "ask_cell=" .. cell.id },
-					})
-				)
-				table.insert(
-					tools,
-					ui.button("", {
-						key = "up",
-						icon = "arrow-up",
-						size = "sm",
-						variant = "quiet",
-						disabled = idx == 1,
-						title = "Move cell up",
-						actions = { click = "move_up=" .. cell.id },
-					})
-				)
-				table.insert(
-					tools,
-					ui.button("", {
-						key = "down",
-						icon = "arrow-down",
-						size = "sm",
-						variant = "quiet",
-						disabled = idx == total,
-						title = "Move cell down",
-						actions = { click = "move_down=" .. cell.id },
-					})
-				)
-				table.insert(
-					tools,
-					ui.button("", {
-						key = "del",
-						icon = "trash",
-						size = "sm",
-						variant = "quiet",
-						title = "Delete cell (x)",
-						actions = { click = "delete_cell=" .. cell.id },
-					})
-				)
-			elseif is_markdown then
-				if is_md_editing then
-					table.insert(
-						tools,
-						ui.button("Preview", {
-							key = "preview",
-							icon = "eye",
-							size = "sm",
-							variant = "default",
-							title = "Render Markdown (Shift+Enter or Esc)",
-							actions = { click = "preview_md=" .. cell.id },
-						})
-					)
-					table.insert(
-						tools,
-						ui.button("Ask…", {
-							key = "ask",
-							icon = "sparkle",
-							size = "sm",
-							variant = "quiet",
-							title = "Ask Agent about this cell",
-							actions = { click = "ask_cell=" .. cell.id },
-						})
-					)
-				else
-					table.insert(
-						tools,
-						ui.button("Edit", {
-							key = "edit",
-							icon = "pen",
-							size = "sm",
-							variant = "quiet",
-							title = "Edit Markdown (Enter)",
-							actions = { click = "edit_md=" .. cell.id },
-						})
-					)
-					table.insert(
-						tools,
-						ui.button("Ask…", {
-							key = "ask",
-							icon = "sparkle",
-							size = "sm",
-							variant = "quiet",
-							title = "Ask Agent about this cell",
-							actions = { click = "ask_cell=" .. cell.id },
-						})
-					)
-					table.insert(
-						tools,
-						ui.button("Code", {
-							key = "type",
-							icon = "swap",
-							size = "sm",
-							variant = "quiet",
-							title = "Convert to Code cell (y)",
-							actions = { click = "toggle_type=" .. cell.id },
-						})
-					)
-					table.insert(
-						tools,
-						ui.button("", {
-							key = "del",
-							icon = "trash",
-							size = "sm",
-							variant = "quiet",
-							title = "Delete cell (x)",
-							actions = { click = "delete_cell=" .. cell.id },
-						})
-					)
-				end
-			else
-				table.insert(
-					tools,
-					ui.button("Code", {
-						key = "type",
-						icon = "swap",
-						size = "sm",
-						variant = "quiet",
-						title = "Convert to Code cell (y)",
-						actions = { click = "toggle_type=" .. cell.id },
-					})
-				)
-				table.insert(
-					tools,
-					ui.button("", {
-						key = "del",
-						icon = "trash",
-						size = "sm",
-						variant = "quiet",
-						title = "Delete cell (x)",
-						actions = { click = "delete_cell=" .. cell.id },
-					})
-				)
-			end
-			table.insert(bar_children, ui.node("row", { key = "tools", role = "nb.cell-tools" }, tools))
+		if idx < total then
+			table.insert(
+				float_tools,
+				ui.button("", {
+					key = "down",
+					icon = "arrow-down",
+					size = "sm",
+					variant = "quiet",
+					title = "Move cell down",
+					actions = { click = "move_down=" .. cell.id },
+				})
+			)
 		end
-
 		table.insert(
-			main_children,
-			ui.node("row", {
-				key = "bar",
-				role = "nb.cell-bar",
-				actions = { click = "select_cell=" .. cell.id },
-			}, bar_children)
+			float_tools,
+			ui.button("", {
+				key = "del",
+				icon = "trash",
+				size = "sm",
+				variant = "quiet",
+				title = "Delete cell (x)",
+				actions = { click = "delete_cell=" .. cell.id },
+			})
+		)
+	elseif is_markdown then
+		if is_md_editing then
+			table.insert(
+				float_tools,
+				ui.button("Done", {
+					key = "preview",
+					icon = "eye",
+					size = "sm",
+					variant = "primary",
+					title = "Render Markdown (Shift+Enter or Esc)",
+					actions = { click = "preview_md=" .. cell.id },
+				})
+			)
+			table.insert(
+				float_tools,
+				ui.button("Ask…", {
+					key = "ask",
+					icon = "sparkle",
+					size = "sm",
+					variant = "quiet",
+					title = "Ask Agent about this cell",
+					actions = { click = "ask_cell=" .. cell.id },
+				})
+			)
+		else
+			table.insert(
+				float_tools,
+				ui.button("Edit", {
+					key = "edit",
+					icon = "pen",
+					size = "sm",
+					variant = "quiet",
+					title = "Edit Markdown (Enter)",
+					actions = { click = "edit_md=" .. cell.id },
+				})
+			)
+			table.insert(
+				float_tools,
+				ui.button("Ask…", {
+					key = "ask",
+					icon = "sparkle",
+					size = "sm",
+					variant = "quiet",
+					title = "Ask Agent about this cell",
+					actions = { click = "ask_cell=" .. cell.id },
+				})
+			)
+			table.insert(
+				float_tools,
+				ui.button("Code", {
+					key = "type",
+					icon = "swap",
+					size = "sm",
+					variant = "quiet",
+					title = "Convert to Code cell (y)",
+					actions = { click = "toggle_type=" .. cell.id },
+				})
+			)
+			table.insert(
+				float_tools,
+				ui.button("", {
+					key = "del",
+					icon = "trash",
+					size = "sm",
+					variant = "quiet",
+					title = "Delete cell (x)",
+					actions = { click = "delete_cell=" .. cell.id },
+				})
+			)
+		end
+	else
+		table.insert(
+			float_tools,
+			ui.button("Code", {
+				key = "type",
+				icon = "swap",
+				size = "sm",
+				variant = "quiet",
+				title = "Convert to Code cell (y)",
+				actions = { click = "toggle_type=" .. cell.id },
+			})
+		)
+		table.insert(
+			float_tools,
+			ui.button("", {
+				key = "del",
+				icon = "trash",
+				size = "sm",
+				variant = "quiet",
+				title = "Delete cell (x)",
+				actions = { click = "delete_cell=" .. cell.id },
+			})
 		)
 	end
+
+	table.insert(
+		main_children,
+		ui.node("row", { key = "float-bar", role = "nb.cell-float-bar" }, float_tools)
+	)
 
 	local body_child: Node
 	if is_markdown and not is_md_editing then
@@ -829,7 +863,7 @@ local function render_cell(
 				end
 			end
 			if #output_nodes > 0 then
-				if is_selected and (not has_error or cell_has_image_output(cell)) then
+				if not has_error or cell_has_image_output(cell) then
 					local out_acts: { Node } = {}
 					if cell_has_analyzable_output(cell) then
 						table.insert(
@@ -884,6 +918,13 @@ local function render_cell(
 			menu = build_cell_context_menu(cell, idx, total, has_error, is_collapsed),
 		},
 	}, { gutter, main_col })
+end
+
+local function get_copilot_status(state: ViewState): CopilotLink.CopilotStatus
+	if state.copilot ~= nil then
+		return state.copilot
+	end
+	return CopilotLink.build_status(nil, 0)
 end
 
 local function render_toolbar(state: ViewState): Node
@@ -985,8 +1026,57 @@ local function render_toolbar(state: ViewState): Node
 			icon = "repeat",
 		})
 	end
+	local copilot = get_copilot_status(state)
+	local copilot_alive = copilot.alive == true
+	local copilot_name = copilot.agent_name or "Copilot"
+	local copilot_queued = copilot.queued or 0
+
 	table.insert(menu_items, "-")
-	table.insert(menu_items, { id = "ask_claude", label = "Ask Claude Code (split)…", icon = "sparkle" })
+	table.insert(menu_items, {
+		id = "pick_agent",
+		label = if copilot_alive then "Switch Agent…" else "Connect Agent…",
+		icon = "sparkle",
+	})
+	table.insert(menu_items, {
+		id = "send_summary",
+		label = "Send notebook summary",
+		icon = "sparkle",
+	})
+	if copilot_alive then
+		table.insert(menu_items, {
+			id = "focus_agent",
+			label = "Focus " .. copilot_name,
+			icon = "eye",
+		})
+	end
+	if copilot_alive and (copilot.state == "working" or copilot.state == "waiting_input") then
+		table.insert(menu_items, {
+			id = "interrupt_agent",
+			label = "Interrupt " .. copilot_name,
+			icon = "stop",
+		})
+	end
+	if copilot_queued > 0 then
+		table.insert(menu_items, {
+			id = "clear_agent_queue",
+			label = string.format(
+				"Clear %d queued prompt%s",
+				copilot_queued,
+				if copilot_queued == 1 then "" else "s"
+			),
+			icon = "x",
+		})
+	end
+	table.insert(menu_items, {
+		id = "new_agent_split",
+		label = "Open new ACP split…",
+		icon = "plus",
+	})
+	table.insert(menu_items, {
+		id = "pick_acp_preset",
+		label = "Default ACP agent…",
+		icon = "server",
+	})
 	table.insert(menu_items, { id = "copy_mcp_config", label = "Copy MCP command", icon = "copy" })
 
 	local is_busy = state.kernel_state == "busy" or state.kernel_state == "restarting"
@@ -1013,15 +1103,42 @@ local function render_toolbar(state: ViewState): Node
 			})
 		)
 	end
+	local copilot_btn_text: string
+	local copilot_btn_tone: string?
+	local copilot_btn_title: string
+	if not copilot_alive then
+		copilot_btn_text = "Copilot"
+		copilot_btn_tone = nil
+		copilot_btn_title = "Ask or open ACP Agent split pane"
+	else
+		local copilot_label = truncate_label(copilot_name, MAX_TOOLBAR_AGENT_CHARS)
+		if copilot_queued > 0 then
+			copilot_btn_text = string.format("%s · %d queued", copilot_label, copilot_queued)
+		elseif copilot.state == "working" then
+			copilot_btn_text = copilot_label .. " · Working"
+		elseif copilot.state == "waiting_input" then
+			copilot_btn_text = copilot_label .. " · Input"
+		else
+			copilot_btn_text = copilot_label
+		end
+		if copilot.state == "waiting_input" then
+			copilot_btn_tone = "warning"
+		elseif copilot.state == "working" or copilot_queued > 0 then
+			copilot_btn_tone = "accent"
+		else
+			copilot_btn_tone = "success"
+		end
+		copilot_btn_title = "Ask " .. copilot_name
+	end
 	table.insert(
 		right_items,
-		ui.button("Copilot", {
+		ui.button(copilot_btn_text, {
 			key = "copilot",
 			icon = "sparkle",
 			size = "sm",
 			variant = "quiet",
-			tone = if state.copilot_alive then "success" else nil,
-			title = "Ask or open Agent split pane",
+			tone = copilot_btn_tone,
+			title = copilot_btn_title,
 			actions = { click = "ask_agent" },
 		})
 	)
@@ -1191,6 +1308,34 @@ local function render_dock(state: ViewState): Node
 	local cells = state.doc.cells
 	local is_edit = state.focused_cell_id ~= nil
 
+	local copilot = get_copilot_status(state)
+	local copilot_alive = copilot.alive == true
+	local copilot_name = copilot.agent_name or "Copilot"
+	local copilot_queued = copilot.queued or 0
+	local dock_copilot_text: string
+	local dock_copilot_tone: string
+	if not copilot_alive then
+		dock_copilot_text = "Copilot"
+		dock_copilot_tone = "muted"
+	else
+		if copilot_queued > 0 then
+			dock_copilot_text = string.format("%s · %d queued", copilot_name, copilot_queued)
+		elseif copilot.state == "working" then
+			dock_copilot_text = copilot_name .. " · Working"
+		elseif copilot.state == "waiting_input" then
+			dock_copilot_text = copilot_name .. " · Input"
+		else
+			dock_copilot_text = copilot_name .. " · Live"
+		end
+		if copilot.state == "waiting_input" then
+			dock_copilot_tone = "warning"
+		elseif copilot.state == "working" or copilot_queued > 0 then
+			dock_copilot_tone = "accent"
+		else
+			dock_copilot_tone = "success"
+		end
+	end
+
 	local segs: { Node } = {
 		ui.node("seg", {
 			key = "save",
@@ -1204,9 +1349,9 @@ local function render_dock(state: ViewState): Node
 			key = "copilot",
 			priority = 9,
 			icon = "sparkle",
-			text = if state.copilot_alive then "Copilot · Live" else "Copilot",
-			tone = if state.copilot_alive then "success" else "muted",
-			actions = { click = "ask_agent" },
+			text = dock_copilot_text,
+			tone = dock_copilot_tone,
+			actions = { click = if copilot_alive then "focus_agent" else "pick_agent" },
 		}),
 		ui.node("seg", {
 			key = "count",
