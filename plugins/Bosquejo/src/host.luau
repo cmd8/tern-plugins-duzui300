@@ -296,6 +296,7 @@ type BrowseCard = {
 	node: DirNode,
 	files: { FileEntry },
 	unclamped: boolean,
+	parent_prefix: string?,
 }
 
 type SearchCard = {
@@ -311,6 +312,7 @@ type Projection = {
 	mode: "browse" | "search",
 	resolved_drill_path: string,
 	browse_cards: { BrowseCard },
+	search_folder_cards: { BrowseCard },
 	search_cards: { SearchCard },
 	omitted_cards: number,
 	visible_files: { FileEntry },
@@ -1404,6 +1406,7 @@ local function browse_projection(state: any, snapshot: Snapshot, drill_path: str
 		mode = "browse",
 		resolved_drill_path = resolved_path,
 		browse_cards = cards,
+		search_folder_cards = {},
 		search_cards = {},
 		omitted_cards = 0,
 		visible_files = visible_files,
@@ -1412,7 +1415,21 @@ local function browse_projection(state: any, snapshot: Snapshot, drill_path: str
 	}
 end
 
+local function token_matches_name(name_lower: string, path_lower: string, tok: string): boolean
+	if name_lower:find(tok, 1, true) ~= nil then
+		return true
+	end
+	if tok:find("/", 1, true) ~= nil then
+		local tail = tok:match("([^/]+)/*$")
+		if tail and name_lower:find(tail, 1, true) ~= nil and path_lower:find(tok, 1, true) ~= nil then
+			return true
+		end
+	end
+	return false
+end
+
 local function search_projection(
+	state: any,
 	snapshot: Snapshot,
 	resolved_drill_path: string,
 	query: string,
@@ -1426,6 +1443,86 @@ local function search_projection(
 		tokens[#tokens + 1] = tok
 	end
 
+	local folder_cards: { BrowseCard } = {}
+	if #tokens > 0 then
+		local candidates: { DirNode } = {}
+		for _, node in pairs(snapshot.nodes) do
+			if node.path ~= "" and ((not git_only) or node.dirtyCount > 0) then
+				local path_lower = node.path:lower()
+				local name_lower = node.name:lower()
+				local hay = path_lower .. " " .. name_lower
+				local all_ok = true
+				local name_hit = false
+				for _, tok in ipairs(tokens) do
+					if not hay:find(tok, 1, true) then
+						all_ok = false
+						break
+					end
+					if not name_hit and token_matches_name(name_lower, path_lower, tok) then
+						name_hit = true
+					end
+				end
+				if all_ok and name_hit then
+					candidates[#candidates + 1] = node
+				end
+			end
+		end
+
+		table.sort(candidates, function(a: DirNode, b: DirNode): boolean
+			if #a.path ~= #b.path then
+				return #a.path < #b.path
+			end
+			return a.path < b.path
+		end)
+
+		local matched_dir_set: { [string]: boolean } = {}
+		local matched_cols: { CollapsedDir } = {}
+		for _, node in ipairs(candidates) do
+			local has_matched_ancestor = false
+			local anc = parent_dir(node.path)
+			while anc ~= "" do
+				if matched_dir_set[anc] then
+					has_matched_ancestor = true
+					break
+				end
+				anc = parent_dir(anc)
+			end
+			if not has_matched_ancestor then
+				matched_dir_set[node.path] = true
+				matched_cols[#matched_cols + 1] = {
+					node = node,
+					segs = { node.name },
+				}
+			end
+		end
+
+		local sorted_cols = sort_collapsed_dirs(matched_cols, sort_by, sort_dir, nil, snapshot)
+		for _, col in ipairs(sorted_cols) do
+			local cnode = col.node
+			local raw_files = cnode.files
+			if git_only then
+				local filtered: { FileEntry } = {}
+				for _, f in ipairs(raw_files) do
+					if f.git ~= nil then
+						filtered[#filtered + 1] = f
+					end
+				end
+				raw_files = filtered
+			end
+			local sorted_files = sort_files(raw_files, sort_by, sort_dir)
+			local pdir = parent_dir(cnode.path)
+			folder_cards[#folder_cards + 1] = {
+				card_kind = #cnode.childPaths > 0 and "nonleaf" or "leaf",
+				key = cnode.path,
+				col = col,
+				node = cnode,
+				files = sorted_files,
+				unclamped = false,
+				parent_prefix = pdir ~= "" and pdir or nil,
+			}
+		end
+	end
+
 	local grouped: { [string]: SearchCard } = {}
 	local order: { SearchCard } = {}
 
@@ -1436,12 +1533,21 @@ local function search_projection(
 				keep = false
 			end
 			if keep and #tokens > 0 then
-				local hay = (f.path .. " " .. f.name .. " " .. f.ext):lower()
+				local path_lower = f.path:lower()
+				local name_ext_lower = (f.name .. " " .. f.ext):lower()
+				local hay = path_lower .. " " .. name_ext_lower
+				local name_hit = false
 				for _, tok in ipairs(tokens) do
 					if not hay:find(tok, 1, true) then
 						keep = false
 						break
 					end
+					if not name_hit and token_matches_name(name_ext_lower, path_lower, tok) then
+						name_hit = true
+					end
+				end
+				if keep and not name_hit then
+					keep = false
 				end
 			end
 			if keep then
@@ -1514,14 +1620,31 @@ local function search_projection(
 		return compare_names(a.dir, b.dir, "asc") < 0
 	end)
 
-	local shown_cards: { SearchCard } = {}
+	local shown_folder_cards: { BrowseCard } = {}
+	local shown_file_cards: { SearchCard } = {}
 	local visible_files: { FileEntry } = {}
-	local cap = math.min(#order, SEARCH_CARD_CAP)
+	local folder_cap = math.min(#folder_cards, SEARCH_CARD_CAP)
+	local file_cap = math.min(#order, math.max(0, SEARCH_CARD_CAP - folder_cap))
 	local row_count = 0
 
-	for i = 1, cap do
+	for i = 1, folder_cap do
+		local card = folder_cards[i]
+		shown_folder_cards[i] = card
+		if not is_card_collapsed(state, card.key, card.card_kind) then
+			local limit = if card.card_kind == "nonleaf"
+				then math.min(#card.files, DIRECT_STRIP_CLAMP)
+				elseif expanded_cards[card.key] then #card.files
+				else math.min(#card.files, LEAF_CLAMP)
+			for j = 1, limit do
+				visible_files[#visible_files + 1] = card.files[j]
+				row_count += 1
+			end
+		end
+	end
+
+	for i = 1, file_cap do
 		local grp = order[i]
-		shown_cards[i] = grp
+		shown_file_cards[i] = grp
 		local ekey = "search:" .. grp.dir
 		local rlimit = expanded_cards[ekey] and #grp.files or math.min(#grp.files, SEARCH_ROW_CLAMP)
 		for j = 1, rlimit do
@@ -1534,10 +1657,11 @@ local function search_projection(
 		mode = "search",
 		resolved_drill_path = resolved_drill_path,
 		browse_cards = {},
-		search_cards = shown_cards,
-		omitted_cards = math.max(0, #order - cap),
+		search_folder_cards = shown_folder_cards,
+		search_cards = shown_file_cards,
+		omitted_cards = math.max(0, (#folder_cards + #order) - (#shown_folder_cards + #shown_file_cards)),
 		visible_files = visible_files,
-		card_count = #shown_cards,
+		card_count = #shown_folder_cards + #shown_file_cards,
 		row_count = row_count,
 	}
 end
@@ -1574,6 +1698,7 @@ local function compute_projection(state: any): Projection
 			mode = is_filtered_mode(state) and "search" or "browse",
 			resolved_drill_path = drill_path,
 			browse_cards = {},
+			search_folder_cards = {},
 			search_cards = {},
 			omitted_cards = 0,
 			visible_files = {},
@@ -1583,7 +1708,7 @@ local function compute_projection(state: any): Projection
 	else
 		local _, resolved = resolve_drill_node(snap, drill_path)
 		if is_filtered_mode(state) then
-			proj = search_projection(snap, resolved, query, git_only, sort_by, sort_dir, state.expanded_cards)
+			proj = search_projection(state, snap, resolved, query, git_only, sort_by, sort_dir, state.expanded_cards)
 		else
 			proj = browse_projection(state, snap, resolved, state.expanded_cards)
 		end
@@ -2722,7 +2847,7 @@ local function build_card_header(
 	end
 
 	local left_col_kids: { Node } = {
-		ui.node("row", { key = "trow", gap = "xs", align = "center" }, title_row_kids),
+		ui.node("row", { key = "trow", gap = "xs", align = "center", min = { w = 0 } }, title_row_kids),
 	}
 	if subtitle and subtitle ~= "" then
 		left_col_kids[#left_col_kids + 1] = ui.el("div", {
@@ -2747,7 +2872,7 @@ local function build_card_header(
 		actions = actions,
 	}, {
 		ui.node("col", { key = "left", gap = "xs", grow = 1, shrink = 1, min = { w = 0 } }, left_col_kids),
-		ui.node("row", { key = "right", gap = "xs", align = "center" }, right_kids),
+		ui.node("row", { key = "right", gap = "xs", align = "center", shrink = 0 }, right_kids),
 	})
 end
 
@@ -2994,12 +3119,15 @@ local function build_browse_card(state: any, snapshot: Snapshot, card: BrowseCar
 
 	local col = card.col :: CollapsedDir
 	local cnode = col.node
-	local allow_manual_move = state.sort_by == "manual"
+	local allow_manual_move = state.sort_by == "manual" and not is_filtered_mode(state)
 
 	if card.card_kind == "nonleaf" then
 		local subtitle = pluralize(#cnode.childPaths, "module") .. " · " .. pluralize(math.max(1, cnode.depth), "level")
 		if state.sort_by == "size" then
 			subtitle = subtitle .. " · " .. format_bytes(cnode.totalBytes or 0)
+		end
+		if card.parent_prefix and card.parent_prefix ~= "" then
+			subtitle = card.parent_prefix .. " · " .. subtitle
 		end
 		local header = build_card_header(
 			chain_title_nodes(col.segs),
@@ -3099,6 +3227,9 @@ local function build_browse_card(state: any, snapshot: Snapshot, card: BrowseCar
 	if state.sort_by == "size" then
 		leaf_sub = leaf_sub .. " · " .. format_bytes(cnode.totalBytes or 0)
 	end
+	if card.parent_prefix and card.parent_prefix ~= "" then
+		leaf_sub = card.parent_prefix .. " · " .. leaf_sub
+	end
 	local header = build_card_header(
 		chain_title_nodes(col.segs),
 		leaf_sub,
@@ -3140,12 +3271,14 @@ local function build_browse_card(state: any, snapshot: Snapshot, card: BrowseCar
 end
 
 local function build_search_card(state: any, snapshot: Snapshot, grp: SearchCard): Node
-	local dir_label = grp.dir == "" and (snapshot.rootName ~= "" and snapshot.rootName or ".") or grp.dir
+	local dir_label = grp.dir == "" and (snapshot.rootName ~= "" and snapshot.rootName or ".") or basename_of(grp.dir)
+	local pdir = grp.dir ~= "" and parent_dir(grp.dir) or ""
+	local sub = pdir ~= "" and (pdir .. " · " .. pluralize(#grp.files, "match", "matches")) or pluralize(#grp.files, "match", "matches")
 	local node = snapshot.nodes[grp.dir]
 	local ekey = "search:" .. grp.dir
 	local header = build_card_header(
 		{ ui.el("span", { key = "leaf", class = "bq-seg-leaf", text = dir_label }) },
-		pluralize(#grp.files, "match", "matches"),
+		sub,
 		#grp.files,
 		grp.dirty_hits,
 		1,
@@ -3499,25 +3632,50 @@ local function build_cards_pane(state: any, proj: Projection, in_split: boolean)
 			})
 		end
 	elseif proj.mode == "search" then
-		if #proj.search_cards == 0 then
+		local has_folders = #proj.search_folder_cards > 0
+		local has_files = #proj.search_cards > 0
+		if not has_folders and not has_files then
 			local reason = state.git_only and trim(state.query) == ""
 				and "No Git-modified files found in this workspace."
-				or "No files match your filter. Press Esc to clear."
+				or "No folders or files match your filter. Press Esc to clear."
 			kids[#kids + 1] = ui.node("empty", {
 				key = "search-empty",
 				icon = "search",
-				title = "No matching files",
+				title = "No matching results",
 				text = reason,
 			})
 		else
-			local grid_cards: { Node } = {}
-			for i, grp in ipairs(proj.search_cards) do
-				grid_cards[i] = build_search_card(state, state.snapshot, grp)
+			if has_folders then
+				if has_files then
+					kids[#kids + 1] = ui.el("div", {
+						key = "sec-folders",
+						class = "bq-search-section",
+						text = "Folders (" .. tostring(#proj.search_folder_cards) .. ")",
+					})
+				end
+				local folder_grid_cards: { Node } = {}
+				for i, card in ipairs(proj.search_folder_cards) do
+					folder_grid_cards[i] = build_browse_card(state, state.snapshot, card)
+				end
+				kids[#kids + 1] = ui.el("div", { key = "grid-folders", class = "bq-grid", role = "bq.grid" }, folder_grid_cards)
 			end
-			kids[#kids + 1] = ui.el("div", { key = "grid", class = "bq-grid", role = "bq.grid" }, grid_cards)
+			if has_files then
+				if has_folders then
+					kids[#kids + 1] = ui.el("div", {
+						key = "sec-files",
+						class = "bq-search-section",
+						text = "Files (" .. pluralize(#proj.search_cards, "folder") .. ")",
+					})
+				end
+				local file_grid_cards: { Node } = {}
+				for i, grp in ipairs(proj.search_cards) do
+					file_grid_cards[i] = build_search_card(state, state.snapshot, grp)
+				end
+				kids[#kids + 1] = ui.el("div", { key = "grid", class = "bq-grid", role = "bq.grid" }, file_grid_cards)
+			end
 			if proj.omitted_cards > 0 then
 				kids[#kids + 1] = ui.text({
-					ui.span("Showing first " .. tostring(SEARCH_CARD_CAP) .. " folders (" .. tostring(proj.omitted_cards) .. " more hidden). Refine filter to narrow results.", "muted"),
+					ui.span("Showing first " .. tostring(SEARCH_CARD_CAP) .. " cards (" .. tostring(proj.omitted_cards) .. " more hidden). Refine filter to narrow results.", "muted"),
 				})
 			end
 		end

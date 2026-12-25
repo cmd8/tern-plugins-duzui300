@@ -237,7 +237,18 @@
 	gap: 8px;
 	justify-content: space-between;
 	min-width: 0;
+	overflow: hidden;
 	padding: 8px 10px;
+}
+
+.sf-main[data-surface='plugin.bosquejo.explorer'] .bq-card-head > .sf-col {
+	min-width: 0;
+	overflow: hidden;
+}
+
+.sf-main[data-surface='plugin.bosquejo.explorer'] .bq-card-head > .sf-row {
+	flex: 0 0 auto;
+	flex-shrink: 0;
 }
 
 .sf-main[data-surface='plugin.bosquejo.explorer'] .bq-card-head.sf-act {
@@ -251,6 +262,11 @@
 .sf-main[data-surface='plugin.bosquejo.explorer'] .bq-seg-parent {
 	color: var(--t3);
 	font-weight: 500;
+	max-width: 100%;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
 }
 
 .sf-main[data-surface='plugin.bosquejo.explorer'] .bq-seg-sep {
@@ -261,6 +277,11 @@
 .sf-main[data-surface='plugin.bosquejo.explorer'] .bq-seg-leaf {
 	color: var(--t1);
 	font-weight: 600;
+	max-width: 100%;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
 }
 
 .sf-main[data-surface='plugin.bosquejo.explorer'] .bq-chain-badge {
@@ -284,7 +305,19 @@
 }
 
 .sf-main[data-surface='plugin.bosquejo.explorer'] .bq-card-head .bq-card-sub {
+	min-width: 0;
+	overflow: hidden;
 	padding: 0;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.sf-main[data-surface='plugin.bosquejo.explorer'] .bq-search-section {
+	color: var(--t3);
+	font-size: 11px;
+	font-weight: 600;
+	letter-spacing: 0.02em;
+	padding: 2px 2px 0;
 }
 
 .sf-main[data-surface='plugin.bosquejo.explorer'] [data-role~='bq.comp-bar'] {
