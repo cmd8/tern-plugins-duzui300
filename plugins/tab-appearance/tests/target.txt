@@ -1,0 +1,33 @@
+ready
+rename "Drawing"
+tab new
+rename "Drawing"
+ready
+tab 1
+carly open
+carly context
+carly last "(active)"
+carly lua "api=plugins['tab-appearance']; original=cx.session:tab_of(cx.session:focused()); return original"
+carly ok
+carly close
+tab 2
+carly open
+carly lua "other=cx.session:tab_of(cx.session:focused()); assert(original~=other); return await(api.prepare_tab())"
+carly last "requires a numeric tab ID"
+carly last "original request"
+carly lua "p=await(api.prepare_tab(original)); return p.guidance"
+carly ok
+carly last "Never retarget to live focus"
+carly lua "p=await(api.prepare_tab(p.tab)); assert(p.tab==original); return await(api.style_tab(p.target,{icon={kind='emoji',value='🎨'},background={kind='color',value='#121936'}}))"
+carly ok
+carly lua "p=await(api.prepare_tab(original)); q=await(api.prepare_tab(other)); assert(p.icon=='emoji 🎨' and p.background=='color #121936' and q.icon=='default' and q.background=='default'); return p.tab"
+carly ok
+carly close
+tab 1
+tab close
+carly open
+carly lua "return await(api.prepare_tab(original))"
+carly last "no longer open"
+carly lua "q=await(api.prepare_tab(other)); assert(q.icon=='default' and q.background=='default'); return q.tab"
+carly ok
+carly close

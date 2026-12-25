@@ -1,0 +1,6 @@
+schema = 1
+id = "tab-appearance"
+name = "Tab Appearance"
+version = "2.0.1"
+description = "Save an icon and background for each Tern tab."
+window = "window.luau"

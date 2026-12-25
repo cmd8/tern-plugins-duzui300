@@ -11,6 +11,7 @@ A small collection of plugins for [Tern](https://stencil.so/tern), Stencil's Rus
 | [Colab Notebook](plugins/NotebookColab/README.md) | Open, edit, and run local `.ipynb` notebooks on Google Colab via `google-colab-cli` with streaming outputs, inline plots, calm document canvas, cell-level 3-way merge, split-pane Agent Copilot handoffs, and a closed-loop CLI/MCP helper. | Available |
 | [Flow Board](plugins/flowboard/README.md) | A responsive Markdown board with drag-and-drop lanes, balanced columns, layout animations, a docked card inspector, live disk sync, and in-place `TODO.md` editing. | Available |
 | [NetEase](plugins/netease/README.md) | Now playing, cover art, lyrics drawer, play/pause, next and previous, per-app volume, Carly tools, and widget-bar controls for the NetEase Cloud Music desktop client. No login. | Available (Windows) |
+| [Tab Design](plugins/tab-appearance/README.md) | Set a custom icon and background for each tab in the sidebar and horizontal tab bar using the native editor or Carly. | Available (macOS) |
 | [Todo Canvas](plugins/TodoCanvas/README.md) | An interactive 19th-century uranographic constellation atlas for Markdown TODO files with semantic links, drag-and-drop group management, Quick-Capture, and lossless two-way sync. | Available |
 
 ## Install
@@ -40,6 +41,7 @@ plugins/
   flowboard/          Responsive Markdown Kanban board with live disk sync (Luau)
   netease/            NetEase Cloud Music player & widget controls (Luau + Windows C# helper)
   NotebookColab/      Google Colab .ipynb runner & Agent Copilot workflow (Luau + Python)
+  tab-appearance/     Per-tab icons and backgrounds with a native macOS editor (Luau + Swift)
   TodoCanvas/         Uranographic constellation atlas for Markdown TODOs (Luau + Node.js)
 ```
 

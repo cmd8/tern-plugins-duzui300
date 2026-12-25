@@ -1,0 +1,89 @@
+ready
+layout studio
+tabs vertical
+tabs autohide off
+rename "Dashboard"
+tab new
+rename "Release notes"
+split right
+ready
+carly open
+carly context
+carly last "prepare_tab, style_tab"
+carly lua "api=plugins['tab-appearance']; second=await(api.prepare_tab(cx.session:tab_of(cx.session:focused()))); return second"
+carly ok
+carly last "look online first"
+carly close
+tab 1
+carly open
+carly lua "assert(await(api.style_tab(second.target, {icon={kind='emoji',value='🦊'},background={kind='stripes',value='#493775'}})) == second.tab); return 'saved'"
+carly ok
+carly lua "return await(api.style_tab(second.target, {icon={kind='default'}}))"
+carly last "Missing or stale target"
+carly lua "first=await(api.prepare_tab(cx.session:tab_of(cx.session:focused()))); return first"
+carly ok
+carly lua "local svg=[[<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><circle cx='12' cy='12' r='11' fill='#ff7d14'/><path d='M4 12H20 M12 4V20' stroke='white' stroke-width='3'/></svg>]]; return await(api.style_tab(first.target, {icon={kind='svg',value=svg},background={kind='grid',value='#245852'}}))"
+carly ok
+carly close
+tab new
+rename "Roadmap"
+ready
+carly open
+carly lua "third=await(api.prepare_tab(cx.session:tab_of(cx.session:focused()))); return third"
+carly ok
+carly lua "local sky=[[<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 400 52' width='400' height='52'><rect width='400' height='52' fill='#508bb9'/><circle fill='#fff2bf' cx='330' cy='19' r='12'/><path d='M0 39L34 13 53 36 88 22 171 54 283 26 309 34 328 27 360 45 380 25 400 35V52H0Z' fill='#2e406f'/></svg>]]; return await(api.style_tab(third.target,{background={kind='svg',value=sky}}))"
+carly ok
+carly close
+tab new
+rename "Notes"
+ready
+carly open
+carly lua "fourth=await(api.prepare_tab(cx.session:tab_of(cx.session:focused()))); return await(api.style_tab(fourth.target,{background={kind='dots',value='#FFE9A9'}}))"
+carly ok
+carly close
+wait 500
+shot vertical
+tabs horizontal
+tab 4
+focus left
+wait 500
+shot horizontal
+layout tiles
+shot tiles
+layout float
+shot floating
+layout rail
+shot rail
+layout studio
+tabs vertical
+rename "Review"
+carly open
+carly lua "p=await(api.prepare_tab(second.tab)); assert(p.tab==second.tab and p.icon=='emoji 🦊' and p.background=='stripes #493775'); return await(api.style_tab(p.target, {icon={kind='default'},background={kind='color',value='wrong'}}))"
+carly last "six-digit"
+carly lua "p=await(api.prepare_tab(second.tab)); assert(p.icon=='emoji 🦊' and p.background=='stripes #493775'); return await(api.style_tab(p.target,{icon={kind='default'}}))"
+carly ok
+carly lua "p=await(api.prepare_tab(second.tab)); assert(p.icon=='default' and p.background=='stripes #493775'); return await(api.style_tab(p.target,{background={kind='default'}}))"
+carly ok
+carly lua "p=await(api.prepare_tab(second.tab)); assert(p.icon=='default' and p.background=='default'); return p.tab"
+carly ok
+carly close
+wait 500
+shot reset
+tab close
+carly open
+carly lua "return await(api.style_tab(p.target,{icon={kind='emoji',value='🦊'}}))"
+carly last "Missing or stale target"
+carly close
+tab 1
+carly open
+carly lua "older=await(api.prepare_tab(first.tab)); current=await(api.prepare_tab(first.tab)); return current"
+carly ok
+carly lua "return await(api.style_tab(older.target,{icon={kind='default'}}))"
+carly last "Missing or stale target"
+carly lua "return await(api.style_tab(current.target,{background={kind='png',value='YnJva2Vu'}}))"
+carly last "base64 PNG"
+carly lua "return await(api.style_tab(current.target,{icon={kind='png',value='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='}}))"
+carly ok
+carly lua "p=await(api.prepare_tab(first.tab)); assert(p.icon=='png' and p.background=='grid #245852'); return p.tab"
+carly ok
+carly close

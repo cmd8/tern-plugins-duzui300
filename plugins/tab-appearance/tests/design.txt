@@ -1,0 +1,65 @@
+ready
+carly open
+carly context
+carly last "prepare_tab, style_tab"
+carly lua "api=plugins['tab-appearance']; tabId=cx.session:tabs()[1].id; return help('plugins.tab-appearance')"
+carly ok
+carly last "see(p.preview)"
+carly last "once per batch"
+carly last "original request"
+carly last "main background subject on the right"
+carly last "cx.session:tabs()"
+carly last "api.style_tab(p.target, changes)"
+carly last "File types alone cannot verify"
+carly lua "p=await(api.prepare_tab(tabId)); assert(not p.preview); return p"
+carly ok
+carly last "3:1 icon contrast"
+carly last "4.5:1 text contrast"
+carly last "center-crop"
+carly last "~72% from the left"
+carly last "far right clear for controls"
+carly last "tabs field is a count"
+carly last "Quote SVG with [=[...]=]"
+carly last "api.prepare_tab(tabId)"
+carly last "omit from or start at 1"
+carly last "api.style_tab(p.target, changes)"
+carly last "scarfed snowman"
+carly last "Vary subjects, composition and technique"
+carly last "inspect both crops of each image"
+carly lua "local svg=[[<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><circle cx='12' cy='12' r='10' fill='#ef5377'/></svg>]]; return await(api.style_tab(p.target,{icon={kind='svg',value=svg}}))"
+carly ok
+carly lua "p=await(api.prepare_tab(tabId)); assert(p.icon=='svg' and p.preview); see(p.preview); return p"
+carly ok
+carly last "image 1"
+carly lua "local svg=[[<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 480 56'><rect width='480' height='56' fill='#173456'/></svg>]]; return await(api.style_tab(p.target,{background={kind='svg',value=svg}}))"
+carly ok
+carly lua "p=await(api.prepare_tab(tabId)); assert(p.icon=='svg' and p.background=='svg'); see(p.preview); return p"
+carly ok
+carly last "image 1"
+carly lua "return await(api.style_tab(p.target,{icon={kind='default'}}))"
+carly ok
+carly lua "p=await(api.prepare_tab(tabId)); assert(p.icon=='default' and p.background=='svg'); see(p.preview); return p"
+carly ok
+carly last "image 1"
+carly lua "local png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='; return await(api.style_tab(p.target,{icon={kind='png',value=png},background={kind='default'}}))"
+carly ok
+carly lua "p=await(api.prepare_tab(tabId)); assert(p.icon=='png' and p.background=='default'); see(p.preview); return p"
+carly ok
+carly last "image 1"
+carly lua "return await(api.style_tab(p.target,{icon={kind='emoji',value='🦊'},background={kind='grid',value='#245852'}}))"
+carly ok
+carly lua "p=await(api.prepare_tab(tabId)); assert(not p.preview and p.icon=='emoji 🦊' and p.background=='grid #245852'); return p.guidance"
+carly ok
+carly last "Match the existing icon or background"
+carly close
+tab new
+ready
+carly open
+carly lua "local count=0; for _,tab in ipairs(cx.session:tabs()) do local svg=string.format([=[<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 %d %d'><circle cx='12' cy='12' r='9' fill='#197367'/></svg>]=],24,24); local changes={icon={kind='svg',value=svg}}; local p=await(api.prepare_tab(tab.id)); assert(await(api.style_tab(p.target, changes))==tab.id); count+=1 end; assert(count==2); return count"
+carly ok
+carly close
+carly open
+carly lua "local tabId=cx.session:tabs()[1].id; return await(api.style_tab(tabId, {icon={kind='default'}}))"
+carly last "api.prepare_tab(tabId)"
+carly last "api.style_tab(p.target, changes)"
+carly close
