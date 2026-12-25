@@ -482,6 +482,33 @@ local function utf16_to_byte(s: string, u16: number): number
 	return #s + 1
 end
 
+local function prev_u16_offset(s: string, cur: number): number
+	if cur <= 0 then return 0 end
+	local units = 0
+	local prev = 0
+	for _, cp in utf8.codes(s) do
+		local w = (cp > 0xFFFF) and 2 or 1
+		if units + w >= cur then
+			return units
+		end
+		prev = units
+		units += w
+	end
+	return prev
+end
+
+local function next_u16_offset(s: string, cur: number): number
+	local target = math.max(0, cur)
+	local units = 0
+	for _, cp in utf8.codes(s) do
+		units += (cp > 0xFFFF) and 2 or 1
+		if units > target then
+			return units
+		end
+	end
+	return units
+end
+
 local function splice16(s: string, from16: number, to16: number, repl: string): string
 	local b1 = utf16_to_byte(s, math.max(0, from16))
 	local b2 = utf16_to_byte(s, math.max(from16, to16))
@@ -4200,6 +4227,87 @@ local function handle_follow_dir(state: any, cx: BlockCx, raw_dir: string)
 	switch_to_root(state, cx, target, false)
 end
 
+local function handle_search_key(state: any, k: Key, cx: BlockCx): boolean
+	if k.name == "escape" then
+		state.search_focused = false
+		cx:frame({ { "focus", tern.json.null } })
+		return true
+	elseif k.name == "enter" then
+		state.search_focused = false
+		cx:frame({ { "focus", tern.json.null } })
+		local proj = compute_projection(state)
+		if #proj.visible_files > 0 then
+			select_file(state, cx, proj.visible_files[1].path, false)
+		end
+		return true
+	elseif k.name == "up" then
+		return move_selection(state, cx, -1)
+	elseif k.name == "down" then
+		return move_selection(state, cx, 1)
+	end
+
+	local len = utf16_len(state.query)
+	local cur = math.max(0, math.min(state.search_cursor or 0, len))
+	local no_mod = not k.ctrl and not k.meta and not k.alt
+
+	if no_mod and not k.shift then
+		if k.name == "left" then
+			state.search_cursor = prev_u16_offset(state.query, cur)
+			return true
+		elseif k.name == "right" then
+			state.search_cursor = next_u16_offset(state.query, cur)
+			return true
+		elseif k.name == "home" then
+			state.search_cursor = 0
+			return true
+		elseif k.name == "end" then
+			state.search_cursor = len
+			return true
+		end
+	end
+
+	if no_mod then
+		if k.name == "backspace" then
+			if cur > 0 then
+				local prev = prev_u16_offset(state.query, cur)
+				state.query = splice16(state.query, prev, cur, "")
+				state.search_cursor = prev
+				ensure_selection_for_view(state, cx, nil, true)
+			end
+			return true
+		elseif k.name == "delete" then
+			if cur < len then
+				local next_pos = next_u16_offset(state.query, cur)
+				state.query = splice16(state.query, cur, next_pos, "")
+				state.search_cursor = cur
+				ensure_selection_for_view(state, cx, nil, true)
+			end
+			return true
+		end
+
+		local raw_text: string? = k.text
+		if (raw_text == nil or raw_text == "") and k.name == "space" then
+			raw_text = " "
+		end
+		if type(raw_text) == "string" and raw_text ~= "" then
+			local ins = (raw_text:gsub("[\r\n]+", " "))
+			state.query = splice16(state.query, cur, cur, ins)
+			state.search_cursor = cur + utf16_len(ins)
+			ensure_selection_for_view(state, cx, nil, true)
+			return true
+		end
+	elseif k.ctrl and not k.meta and not k.alt and k.name == "u" then
+		if cur > 0 then
+			state.query = splice16(state.query, 0, cur, "")
+			state.search_cursor = 0
+			ensure_selection_for_view(state, cx, nil, true)
+		end
+		return true
+	end
+
+	return false
+end
+
 local block_def: BlockDef<any> = {
 	font = "sans",
 	features = { "edit" },
@@ -4363,30 +4471,14 @@ local block_def: BlockDef<any> = {
 		end
 
 		if state.search_focused then
-			if k.name == "escape" then
-				state.search_focused = false
-				cx:frame({ { "focus", tern.json.null } })
-				return true
-			elseif k.name == "enter" then
-				state.search_focused = false
-				cx:frame({ { "focus", tern.json.null } })
-				local proj = compute_projection(state)
-				if #proj.visible_files > 0 then
-					select_file(state, cx, proj.visible_files[1].path, false)
-				end
-				return true
-			elseif k.name == "up" then
-				return move_selection(state, cx, -1)
-			elseif k.name == "down" then
-				return move_selection(state, cx, 1)
-			end
-			return false
+			return handle_search_key(state, k, cx)
 		end
 
 		local no_mod = not k.ctrl and not k.meta and not k.alt
 
 		if k.name == "/" and no_mod then
 			state.search_focused = true
+			state.search_cursor = utf16_len(state.query)
 			cx:frame({ { "focus", "dock.dock-row.search" } })
 			return true
 		elseif k.name == "backspace" and no_mod then
